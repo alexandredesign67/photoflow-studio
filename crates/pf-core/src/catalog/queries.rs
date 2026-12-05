@@ -1,0 +1,532 @@
+use super::Catalog;
+use crate::{Error, Result, now_rfc3339};
+use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderRow {
+    pub id: String,
+    pub path: String,
+    pub managed: bool,
+    pub added_at: String,
+    pub photo_count: i64,
+    pub missing_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRow {
+    pub id: String,
+    pub name: String,
+    pub event_date: Option<String>,
+    pub location: String,
+    pub photo_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhotoRow {
+    pub id: String,
+    pub folder_id: String,
+    pub abs_path: String,
+    pub file_name: String,
+    pub format: String,
+    pub is_raw: bool,
+    pub size_bytes: i64,
+    pub capture_time: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens: Option<String>,
+    pub iso: Option<i64>,
+    pub exposure_time: Option<String>,
+    pub f_number: Option<f64>,
+    pub focal_length: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub rating: i64,
+    pub flag: i64,
+    pub event_id: Option<String>,
+    pub missing: bool,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CatalogStats {
+    pub photos: i64,
+    pub raw: i64,
+    pub folders: i64,
+    pub events: i64,
+    pub total_bytes: i64,
+    pub missing: i64,
+    pub duplicate_groups: i64,
+    pub picked: i64,
+    pub rejected: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSessionRow {
+    pub id: String,
+    pub source_path: String,
+    pub mode: String,
+    pub dest_path: Option<String>,
+    pub status: String,
+    pub files_found: i64,
+    pub files_imported: i64,
+    pub duplicates: i64,
+    pub errors: i64,
+    pub started_at: String,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoQuery {
+    pub folder_id: Option<String>,
+    pub event_id: Option<String>,
+    pub search: Option<String>,
+    pub min_rating: Option<i64>,
+    pub flag: Option<i64>,
+    pub only_duplicates: Option<bool>,
+    pub sort: Option<String>,
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhotoPage {
+    pub total: i64,
+    pub items: Vec<PhotoRow>,
+}
+
+/// Dados de uma foto a inserir (produzidos pelo importador).
+#[derive(Debug, Clone)]
+pub struct NewPhoto {
+    pub folder_id: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub format: &'static str,
+    pub is_raw: bool,
+    pub size_bytes: i64,
+    pub file_modified_at: Option<String>,
+    pub content_hash: String,
+    pub meta: crate::metadata::BasicMetadata,
+    pub event_id: Option<String>,
+    pub import_session_id: String,
+}
+
+impl Catalog {
+    // ---------------------------------------------------------------- pastas
+    pub fn upsert_folder(&self, path: &Path, managed: bool) -> Result<String> {
+        let p = path.to_string_lossy().to_string();
+        if let Some(id) = self
+            .conn
+            .query_row("SELECT id FROM folders WHERE path = ?1", params![p], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(
+            "INSERT INTO folders (id, path, managed, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, p, managed as i64, now_rfc3339()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.path, f.managed, f.added_at,
+                    (SELECT count(*) FROM photos p WHERE p.folder_id = f.id),
+                    (SELECT count(*) FROM photos p WHERE p.folder_id = f.id AND p.missing = 1)
+             FROM folders f ORDER BY f.path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FolderRow {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                managed: r.get::<_, i64>(2)? == 1,
+                added_at: r.get(3)?,
+                photo_count: r.get(4)?,
+                missing_count: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn folder_path(&self, folder_id: &str) -> Result<PathBuf> {
+        let p: String = self.conn.query_row(
+            "SELECT path FROM folders WHERE id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(PathBuf::from(p))
+    }
+
+    // ---------------------------------------------------------------- eventos
+    pub fn create_event(
+        &self,
+        name: &str,
+        event_date: Option<&str>,
+        location: &str,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return Err(Error::Other("Nome do evento inválido".into()));
+        }
+        if let Some(d) = event_date {
+            time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]"))
+                .map_err(|_| Error::Other("Data do evento inválida (use AAAA-MM-DD)".into()))?;
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(
+            "INSERT INTO events (id, name, event_date, location, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, event_date, location.trim(), now_rfc3339()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_events(&self) -> Result<Vec<EventRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.name, e.event_date, e.location, (SELECT count(*) FROM photos p WHERE p.event_id = e.id)
+             FROM events e ORDER BY e.event_date DESC, e.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(EventRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                event_date: r.get(2)?,
+                location: r.get(3)?,
+                photo_count: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn assign_event(&self, photo_ids: &[String], event_id: Option<&str>) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare("UPDATE photos SET event_id = ?1 WHERE id = ?2")?;
+            for id in photo_ids {
+                n += stmt.execute(params![event_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // ---------------------------------------------------------------- fotos
+    pub fn find_photo_by_hash(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM photos WHERE content_hash = ?1 LIMIT 1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn photo_exists_at(&self, folder_id: &str, rel_path: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM photos WHERE folder_id = ?1 AND rel_path = ?2",
+                params![folder_id, rel_path],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Insere um lote numa única transação (muito mais rápido no SQLite).
+    pub fn insert_photos(&self, batch: &[NewPhoto]) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_rfc3339();
+        let mut ids = Vec::with_capacity(batch.len());
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO photos (id, folder_id, rel_path, file_name, format, is_raw, size_bytes, file_modified_at,
+                    content_hash, capture_time, camera_make, camera_model, lens, iso, exposure_time, f_number,
+                    focal_length, width, height, orientation, event_id, import_session_id, imported_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            )?;
+            let mut meta_stmt =
+                tx.prepare("INSERT OR REPLACE INTO metadata (photo_id, namespace, key, value) VALUES (?1, 'exif', ?2, ?3)")?;
+            for p in batch {
+                let id = uuid::Uuid::now_v7().to_string();
+                let m = &p.meta;
+                stmt.execute(params![
+                    id,
+                    p.folder_id,
+                    p.rel_path,
+                    p.file_name,
+                    p.format,
+                    p.is_raw as i64,
+                    p.size_bytes,
+                    p.file_modified_at,
+                    p.content_hash,
+                    m.capture_time,
+                    m.camera_make,
+                    m.camera_model,
+                    m.lens,
+                    m.iso,
+                    m.exposure_time,
+                    m.f_number,
+                    m.focal_length,
+                    m.width,
+                    m.height,
+                    m.orientation,
+                    p.event_id,
+                    p.import_session_id,
+                    now
+                ])?;
+                for (k, v) in &m.extra {
+                    meta_stmt.execute(params![id, k, v])?;
+                }
+                ids.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn list_photos(&self, q: &PhotoQuery) -> Result<PhotoPage> {
+        let mut where_ = vec!["1=1".to_string()];
+        let mut args: Vec<Value> = Vec::new();
+        if let Some(f) = &q.folder_id {
+            where_.push("p.folder_id = ?".into());
+            args.push(f.clone().into());
+        }
+        if let Some(e) = &q.event_id {
+            where_.push("p.event_id = ?".into());
+            args.push(e.clone().into());
+        }
+        if let Some(s) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            where_.push("p.file_name LIKE ? ESCAPE '\\' COLLATE NOCASE".into());
+            let esc = s
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            args.push(format!("%{esc}%").into());
+        }
+        if let Some(r) = q.min_rating {
+            where_.push("p.rating >= ?".into());
+            args.push(r.into());
+        }
+        if let Some(f) = q.flag {
+            where_.push("p.flag = ?".into());
+            args.push(f.into());
+        }
+        if q.only_duplicates == Some(true) {
+            where_.push("p.content_hash IN (SELECT content_hash FROM photos GROUP BY content_hash HAVING count(*) > 1)".into());
+        }
+        let order = match q.sort.as_deref() {
+            Some("name") => "p.file_name COLLATE NOCASE, p.id",
+            Some("imported") => "p.imported_at DESC, p.id",
+            Some("size") => "p.size_bytes DESC, p.id",
+            _ => "coalesce(p.capture_time, p.file_modified_at) , p.file_name COLLATE NOCASE",
+        };
+        let where_sql = where_.join(" AND ");
+        let total: i64 = self.conn.query_row(
+            &format!("SELECT count(*) FROM photos p WHERE {where_sql}"),
+            params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?;
+        let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+        let offset = q.offset.unwrap_or(0).max(0);
+        let sql = format!(
+            "SELECT p.id, p.folder_id, f.path, p.rel_path, p.file_name, p.format, p.is_raw, p.size_bytes, p.capture_time,
+                    p.camera_model, p.lens, p.iso, p.exposure_time, p.f_number, p.focal_length, p.width, p.height,
+                    p.rating, p.flag, p.event_id, p.missing, p.content_hash
+             FROM photos p JOIN folders f ON f.id = p.folder_id
+             WHERE {where_sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(params_from_iter(args.iter()), |r| {
+                let folder: String = r.get(2)?;
+                let rel: String = r.get(3)?;
+                Ok(PhotoRow {
+                    id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    abs_path: Path::new(&folder).join(rel).to_string_lossy().into_owned(),
+                    file_name: r.get(4)?,
+                    format: r.get(5)?,
+                    is_raw: r.get::<_, i64>(6)? == 1,
+                    size_bytes: r.get(7)?,
+                    capture_time: r.get(8)?,
+                    camera_model: r.get(9)?,
+                    lens: r.get(10)?,
+                    iso: r.get(11)?,
+                    exposure_time: r.get(12)?,
+                    f_number: r.get(13)?,
+                    focal_length: r.get(14)?,
+                    width: r.get(15)?,
+                    height: r.get(16)?,
+                    rating: r.get(17)?,
+                    flag: r.get(18)?,
+                    event_id: r.get(19)?,
+                    missing: r.get::<_, i64>(20)? == 1,
+                    content_hash: r.get(21)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(PhotoPage { total, items })
+    }
+
+    pub fn stats(&self) -> Result<CatalogStats> {
+        Ok(self.conn.query_row(
+            "SELECT
+                (SELECT count(*) FROM photos),
+                (SELECT count(*) FROM photos WHERE is_raw = 1),
+                (SELECT count(*) FROM folders),
+                (SELECT count(*) FROM events),
+                (SELECT coalesce(sum(size_bytes), 0) FROM photos),
+                (SELECT count(*) FROM photos WHERE missing = 1),
+                (SELECT count(*) FROM (SELECT content_hash FROM photos GROUP BY content_hash HAVING count(*) > 1)),
+                (SELECT count(*) FROM photos WHERE flag = 1),
+                (SELECT count(*) FROM photos WHERE flag = -1)",
+            [],
+            |r| {
+                Ok(CatalogStats {
+                    photos: r.get(0)?,
+                    raw: r.get(1)?,
+                    folders: r.get(2)?,
+                    events: r.get(3)?,
+                    total_bytes: r.get(4)?,
+                    missing: r.get(5)?,
+                    duplicate_groups: r.get(6)?,
+                    picked: r.get(7)?,
+                    rejected: r.get(8)?,
+                })
+            },
+        )?)
+    }
+
+    /// Confere se cada arquivo referenciado ainda existe e marca os ausentes.
+    /// Não altera nem remove nada no disco.
+    pub fn verify_files(&self) -> Result<(i64, i64)> {
+        let folders = self.list_folders()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let (mut checked, mut missing) = (0i64, 0i64);
+        {
+            let mut sel = tx.prepare("SELECT id, rel_path FROM photos WHERE folder_id = ?1")?;
+            let mut upd = tx.prepare("UPDATE photos SET missing = ?1 WHERE id = ?2")?;
+            for f in &folders {
+                let base = PathBuf::from(&f.path);
+                let rows: Vec<(String, String)> = sel
+                    .query_map(params![f.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (id, rel) in rows {
+                    let exists = base.join(&rel).is_file();
+                    checked += 1;
+                    if !exists {
+                        missing += 1;
+                    }
+                    upd.execute(params![(!exists) as i64, id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((checked, missing))
+    }
+
+    pub fn photo_abs_path(&self, photo_id: &str) -> Result<PathBuf> {
+        let (folder_id, rel): (String, String) = self.conn.query_row(
+            "SELECT folder_id, rel_path FROM photos WHERE id = ?1",
+            params![photo_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(self.folder_path(&folder_id)?.join(rel))
+    }
+
+    // ---------------------------------------------------------------- importações
+    pub fn start_import_session(
+        &self,
+        source: &Path,
+        mode: &str,
+        dest: Option<&Path>,
+        event_id: Option<&str>,
+    ) -> Result<String> {
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(
+            "INSERT INTO import_sessions (id, source_path, mode, dest_path, event_id, status, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6)",
+            params![id, source.to_string_lossy(), mode, dest.map(|d| d.to_string_lossy().into_owned()), event_id, now_rfc3339()],
+        )?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_import_session(
+        &self,
+        id: &str,
+        status: &str,
+        found: i64,
+        imported: i64,
+        duplicates: i64,
+        errors: i64,
+        duration_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE import_sessions SET status = ?2, files_found = ?3, files_imported = ?4, duplicates = ?5, errors = ?6,
+                    finished_at = ?7, duration_ms = ?8 WHERE id = ?1",
+            params![id, status, found, imported, duplicates, errors, now_rfc3339(), duration_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_import_sessions(&self, limit: i64) -> Result<Vec<ImportSessionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_path, mode, dest_path, status, files_found, files_imported, duplicates, errors, started_at, duration_ms
+             FROM import_sessions ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(ImportSessionRow {
+                id: r.get(0)?,
+                source_path: r.get(1)?,
+                mode: r.get(2)?,
+                dest_path: r.get(3)?,
+                status: r.get(4)?,
+                files_found: r.get(5)?,
+                files_imported: r.get(6)?,
+                duplicates: r.get(7)?,
+                errors: r.get(8)?,
+                started_at: r.get(9)?,
+                duration_ms: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---------------------------------------------------------------- configurações
+    pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM application_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO application_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, value.to_string(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn export_profile_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM export_profiles ORDER BY builtin DESC, name")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}

@@ -1,0 +1,47 @@
+//! Camada Tauri: expõe o motor (`pf-core`) para a interface.
+//! Nenhuma regra de negócio aqui; apenas estado, threads e eventos.
+
+mod commands;
+mod state;
+
+use state::AppState;
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let config_dir = app.path().app_config_dir()?;
+            let data_dir = app.path().app_data_dir()?;
+            let pictures = app.path().picture_dir().ok();
+            let state = AppState::new(config_dir, data_dir, pictures);
+            state.restore_last_catalog();
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_status,
+            commands::open_catalog,
+            commands::close_catalog,
+            commands::catalog_stats,
+            commands::list_folders,
+            commands::list_events,
+            commands::create_event,
+            commands::assign_event,
+            commands::list_photos,
+            commands::list_import_sessions,
+            commands::start_import,
+            commands::cancel_import,
+            commands::verify_files,
+            commands::integrity_check,
+            commands::backup_catalog,
+            commands::hardware_info,
+            commands::hardware_usage,
+            commands::get_setting,
+            commands::set_setting,
+        ])
+        .run(tauri::generate_context!())
+        .expect("falha ao iniciar o PhotoFlow Studio");
+}

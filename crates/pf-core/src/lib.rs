@@ -1,0 +1,22 @@
+//! PhotoFlow Studio: núcleo sem interface.
+//!
+//! Tudo que é regra de negócio, arquivo, catálogo e (futuramente) processamento
+//! de imagem vive aqui, para ser testado sem a UI e reutilizado por Windows e macOS.
+
+pub mod catalog;
+pub mod error;
+pub mod formats;
+pub mod hardware;
+pub mod import;
+pub mod metadata;
+pub mod paths;
+
+pub use catalog::Catalog;
+pub use error::{Error, Result};
+
+/// Instante atual em RFC 3339 (UTC).
+pub(crate) fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}

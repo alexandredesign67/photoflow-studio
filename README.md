@@ -1,0 +1,40 @@
+# PhotoFlow Studio
+
+App desktop local para fluxo de fotografia esportiva: importação, organização, culling, revelação RAW não destrutiva e exportação em alto volume.
+Windows 10/11 e macOS (Apple Silicon e Intel). Tudo roda no computador: nenhuma foto vai para a nuvem e não há dependência da Adobe.
+
+**Estado:** Fase 1 (Fundação) pronta: catálogo, importação, Library, Dashboard, Histórico, Hardware Monitor e Configurações.
+Veja a arquitetura, a avaliação de bibliotecas e o roadmap em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md).
+
+## Desenvolvimento
+
+Pré-requisitos: Node.js 20+, Rust estável e os [pré-requisitos do Tauri](https://tauri.app/start/prerequisites/) do seu sistema (WebView2 no Windows; Xcode Command Line Tools no macOS).
+
+```bash
+npm install
+npm run tauri dev
+```
+
+Testes do motor:
+
+```bash
+cargo test -p pf-core
+```
+
+Benchmark de importação (use um cartão ou pasta real):
+
+```bash
+cargo run --release -p pf-core --example import_bench -- <origem> <catalogo.pfcat> --copy <destino>
+```
+
+Build de distribuição:
+
+```bash
+npm run tauri build
+```
+
+## Garantias
+
+- Arquivos originais nunca são modificados.
+- Toda gravação é atômica (temporário + verificação + renomear), sem sobrescrever.
+- Catálogo SQLite com backup verificado e verificação de integridade.

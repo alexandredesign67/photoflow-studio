@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+/* PhotoFlow Studio — cinzas neutros (sem tingir a percepção de cor das fotos),
+   um único acento azul para foco e ação, tipografia compacta de estação de trabalho. */
+@theme {
+  --color-app: #111113;
+  --color-panel: #18181b;
+  --color-panel-2: #1f1f23;
+  --color-panel-3: #27272c;
+  --color-edge: #2c2c31;
+  --color-edge-strong: #3a3a41;
+  --color-ink: #e6e6e9;
+  --color-ink-2: #a1a1aa;
+  --color-ink-3: #6b6b74;
+  --color-accent: #4c9aff;
+  --color-accent-2: #2f7de6;
+  --color-ok: #4ade80;
+  --color-warn: #fbbf24;
+  --color-bad: #f87171;
+  --font-sans: "Inter", "SF Pro Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    color-scheme: dark;
+  }
+  body {
+    margin: 0;
+    background: var(--color-app);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+  input,
+  select,
+  textarea {
+    user-select: text;
+  }
+  :focus-visible {
+    outline: 1.5px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #34343a;
+    border: 3px solid transparent;
+    background-clip: content-box;
+    border-radius: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,134 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type AppStatus = {
+  catalogPath: string | null;
+  defaultCatalogPath: string;
+  defaultLibraryPath: string;
+  importRunning: boolean;
+  version: string;
+};
+
+export type CatalogStats = {
+  photos: number;
+  raw: number;
+  folders: number;
+  events: number;
+  total_bytes: number;
+  missing: number;
+  duplicate_groups: number;
+  picked: number;
+  rejected: number;
+};
+
+export type FolderRow = { id: string; path: string; managed: boolean; added_at: string; photo_count: number; missing_count: number };
+export type EventRow = { id: string; name: string; event_date: string | null; location: string; photo_count: number };
+
+export type PhotoRow = {
+  id: string;
+  folder_id: string;
+  abs_path: string;
+  file_name: string;
+  format: string;
+  is_raw: boolean;
+  size_bytes: number;
+  capture_time: string | null;
+  camera_model: string | null;
+  lens: string | null;
+  iso: number | null;
+  exposure_time: string | null;
+  f_number: number | null;
+  focal_length: number | null;
+  width: number | null;
+  height: number | null;
+  rating: number;
+  flag: number;
+  event_id: string | null;
+  missing: boolean;
+  content_hash: string;
+};
+
+export type PhotoQuery = {
+  folderId?: string;
+  eventId?: string;
+  search?: string;
+  onlyDuplicates?: boolean;
+  sort?: "capture" | "name" | "imported" | "size";
+  offset?: number;
+  limit?: number;
+};
+
+export type ImportSession = {
+  id: string;
+  source_path: string;
+  mode: "reference" | "copy";
+  dest_path: string | null;
+  status: string;
+  files_found: number;
+  files_imported: number;
+  duplicates: number;
+  errors: number;
+  started_at: string;
+  duration_ms: number | null;
+};
+
+export type ImportOptions = {
+  source: string;
+  mode: { kind: "reference" } | { kind: "copy"; destRoot: string };
+  eventId: string | null;
+  recursive: boolean;
+  skipDuplicates: boolean;
+};
+
+export type ImportProgress = { phase: "scanning" | "processing" | "done"; total: number; processed: number; imported: number; duplicates: number; errors: number };
+export type ImportReport = {
+  sessionId: string;
+  status: string;
+  filesFound: number;
+  imported: number;
+  duplicates: number;
+  alreadyInCatalog: number;
+  unsupported: number;
+  errors: { path: string; message: string }[];
+  durationMs: number;
+  threads: number;
+};
+
+export type DiskInfo = { name: string; mountPoint: string; kind: string; totalBytes: number; availableBytes: number; removable: boolean };
+export type HardwareInfo = {
+  os: string;
+  osVersion: string;
+  arch: string;
+  cpuBrand: string;
+  physicalCores: number;
+  logicalCores: number;
+  totalMemoryBytes: number;
+  availableMemoryBytes: number;
+  disks: DiskInfo[];
+  suggestedImportThreads: number;
+  suggestedRenderThreads: number;
+};
+export type LiveUsage = { cpuPercent: number; perCorePercent: number[]; usedMemoryBytes: number; totalMemoryBytes: number; processMemoryBytes: number };
+
+export const api = {
+  appStatus: () => invoke<AppStatus>("app_status"),
+  openCatalog: (path: string) => invoke<string>("open_catalog", { path }),
+  closeCatalog: () => invoke<void>("close_catalog"),
+  stats: () => invoke<CatalogStats>("catalog_stats"),
+  folders: () => invoke<FolderRow[]>("list_folders"),
+  events: () => invoke<EventRow[]>("list_events"),
+  createEvent: (name: string, eventDate: string | null, location: string) => invoke<string>("create_event", { name, eventDate, location }),
+  assignEvent: (photoIds: string[], eventId: string | null) => invoke<number>("assign_event", { photoIds, eventId }),
+  photos: (query: PhotoQuery) => invoke<{ total: number; items: PhotoRow[] }>("list_photos", { query }),
+  importSessions: () => invoke<ImportSession[]>("list_import_sessions"),
+  startImport: (options: ImportOptions) => invoke<void>("start_import", { options }),
+  cancelImport: () => invoke<boolean>("cancel_import"),
+  verifyFiles: () => invoke<{ checked: number; missing: number }>("verify_files"),
+  integrityCheck: () => invoke<string[]>("integrity_check"),
+  backup: () => invoke<string>("backup_catalog"),
+  hardware: () => invoke<HardwareInfo>("hardware_info"),
+  usage: () => invoke<LiveUsage | null>("hardware_usage"),
+};
+
+export function errMsg(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : "Erro inesperado";
+}
