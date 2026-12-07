@@ -79,12 +79,36 @@ export type PhotoQuery = {
   flag?: -1 | 0 | 1;
   minRating?: number;
   unrated?: boolean;
+  excludeRejected?: boolean;
   sort?: "capture" | "name" | "imported" | "size";
   offset?: number;
   limit?: number;
 };
 
 export type CullCounts = { total: number; picked: number; rejected: number; unflagged: number; rated: number };
+
+export type ExportSettings = {
+  format: "jpeg";
+  quality: number;
+  resize: { mode: "long_edge" | "short_edge" | "width" | "height"; pixels: number } | null;
+  allow_upscale: boolean;
+  watermark: boolean;
+  color_space: "sRGB";
+  metadata: { exif: boolean; iptc: boolean; xmp: boolean; strip_gps: boolean };
+  rename: string;
+  dpi: number;
+  sharpen: { target: "screen" | "matte" | "glossy"; amount: "low" | "standard" | "high" } | null;
+  max_kb: number | null;
+};
+export type ExportProfile = { id: string; name: string; builtin: boolean; settings: ExportSettings };
+export type WatermarkConfig = { path: string | null; position: string; scale_pct: number; opacity: number; margin_pct: number };
+export type Identity = { author: string; copyright: string };
+export type ExportConfig = { watermark: WatermarkConfig; identity: Identity };
+export type ExportJob = {
+  id: string; profile_name: string; dest_path: string; status: "queued" | "running" | "paused" | "completed" | "failed" | "cancelled" | "interrupted";
+  total: number; done: number; failed: number; skipped: number; created_at: string; started_at: string | null; finished_at: string | null;
+};
+export type ExportProgress = { job_id: string; total: number; done: number; failed: number; skipped: number; current: string | null; status: string };
 
 export type ImportSession = {
   id: string;
@@ -162,6 +186,22 @@ export const api = {
   createPreset: (name: string, group: string, params: DevelopParams) => invoke<PresetRow>("create_preset", { name, group, params }),
   deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
   applyEdit: (photoIds: string[], params: DevelopParams, label: string) => invoke<number>("apply_edit", { photoIds, params, label }),
+  exportProfiles: () => invoke<ExportProfile[]>("export_profiles"),
+  saveExportProfile: (id: string | null, name: string, settings: ExportSettings) => invoke<string>("save_export_profile", { id, name, settings }),
+  deleteExportProfile: (id: string) => invoke<void>("delete_export_profile", { id }),
+  exportConfig: () => invoke<ExportConfig>("export_config"),
+  setExportConfig: (config: ExportConfig) => invoke<void>("set_export_config", { config }),
+  watermarkPreview: async (photoId: string, watermark: WatermarkConfig) =>
+    new Blob([await invoke<ArrayBuffer>("watermark_preview", { photoId, watermark })], { type: "image/jpeg" }),
+  photoIds: (query: PhotoQuery) => invoke<string[]>("photo_ids", { query }),
+  startExport: (profileId: string, photoIds: string[], dest: string, skipUnchanged: boolean) =>
+    invoke<string>("start_export", { profileId, photoIds, dest, skipUnchanged }),
+  exportJobs: () => invoke<ExportJob[]>("export_jobs"),
+  exportJobErrors: (jobId: string) => invoke<[string, string][]>("export_job_errors", { jobId }),
+  pauseExport: (jobId: string) => invoke<boolean>("pause_export", { jobId }),
+  cancelExport: (jobId: string) => invoke<boolean>("cancel_export", { jobId }),
+  resumeExport: (jobId: string) => invoke<void>("resume_export", { jobId }),
+  deleteExportJob: (jobId: string) => invoke<void>("delete_export_job", { jobId }),
   photos: (query: PhotoQuery) => invoke<{ total: number; items: PhotoRow[] }>("list_photos", { query }),
   importSessions: () => invoke<ImportSession[]>("list_import_sessions"),
   startImport: (options: ImportOptions) => invoke<void>("start_import", { options }),

@@ -122,6 +122,8 @@ pub struct PhotoQuery {
     pub flag: Option<i64>,
     /// Somente fotos sem estrelas.
     pub unrated: Option<bool>,
+    /// Esconde as rejeitadas.
+    pub exclude_rejected: Option<bool>,
     pub only_duplicates: Option<bool>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
@@ -358,6 +360,9 @@ impl Catalog {
         }
         if q.unrated == Some(true) {
             where_.push("p.rating = 0".into());
+        }
+        if q.exclude_rejected == Some(true) {
+            where_.push("p.flag <> -1".into());
         }
         if q.only_duplicates == Some(true) {
             where_.push("p.content_hash IN (SELECT content_hash FROM photos GROUP BY content_hash HAVING count(*) > 1)".into());

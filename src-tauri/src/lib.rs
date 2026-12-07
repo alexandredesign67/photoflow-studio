@@ -3,6 +3,7 @@
 
 mod commands;
 mod develop;
+mod export;
 mod previews;
 mod state;
 
@@ -22,6 +23,7 @@ pub fn run() {
             state.restore_last_catalog();
             app.manage(state);
             previews::request_previews(app.handle());
+            export::ensure_worker(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -56,6 +58,20 @@ pub fn run() {
             develop::create_preset,
             develop::delete_preset,
             develop::apply_edit,
+            export::export_profiles,
+            export::save_export_profile,
+            export::delete_export_profile,
+            export::export_config,
+            export::set_export_config,
+            export::watermark_preview,
+            export::photo_ids,
+            export::start_export,
+            export::export_jobs,
+            export::export_job_errors,
+            export::pause_export,
+            export::cancel_export,
+            export::resume_export,
+            export::delete_export_job,
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o PhotoFlow Studio");

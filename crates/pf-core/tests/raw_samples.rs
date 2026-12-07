@@ -93,9 +93,23 @@ fn sl3_cr3_develop_engine() {
         };
         let base = mean(&DevelopParams::default());
         // Calibrado para ficar perto do JPEG da câmera (média ~110–125 nas amostras).
-        assert!((70.0..170.0).contains(&base), "{}: média {base}", f.display());
-        let up = mean(&DevelopParams { exposure: 1.0, ..Default::default() });
-        let down = mean(&DevelopParams { exposure: -1.0, ..Default::default() });
-        assert!(up > base + 10.0 && down < base - 10.0, "{}: {down} {base} {up}", f.display());
+        assert!(
+            (70.0..170.0).contains(&base),
+            "{}: média {base}",
+            f.display()
+        );
+        let up = mean(&DevelopParams {
+            exposure: 1.0,
+            ..Default::default()
+        });
+        let down = mean(&DevelopParams {
+            exposure: -1.0,
+            ..Default::default()
+        });
+        assert!(
+            up > base + 10.0 && down < base - 10.0,
+            "{}: {down} {base} {up}",
+            f.display()
+        );
     }
 }

@@ -136,11 +136,31 @@ pub struct WorkingImage {
 /// Lê o original e prepara a imagem de trabalho com lado maior até `max_side`
 /// (`None` = resolução total, com demosaico AHD nos RAW).
 pub fn load_working(path: &Path, format: Format, max_side: Option<u32>) -> Result<WorkingImage> {
-    let (img, kind) = if format.is_raw() {
+    let (img, kind) = decode_linear(path, format, max_side)?;
+    let img = match max_side {
+        Some(m) => fit_linear(img, m, FilterType::Triangle),
+        None => img,
+    };
+    Ok(WorkingImage {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+        kind,
+    })
+}
+
+/// Decodifica o original em RGB linear. Em RAW, se a saída final precisa de no máximo
+/// `need_long` pixels no lado maior e a metade da resolução do sensor já basta, usa a
+/// decodificação em meia resolução (sem interpolação, bem mais rápida); senão, AHD.
+pub fn decode_linear(
+    path: &Path,
+    format: Format,
+    need_long: Option<u32>,
+) -> Result<(Rgb32FImage, SourceKind)> {
+    if format.is_raw() {
         let mut raw = RawFile::open(path)?;
-        // Metade da resolução do sensor (sem interpolação) já passa de WORKING_SIDE nas
-        // câmeras atuais e é bem mais rápida que o AHD.
-        let half = max_side.is_some_and(|m| m * 2 <= raw.info().width.max(raw.info().height));
+        let info = raw.info();
+        let half = need_long.is_some_and(|m| m * 2 <= info.width.max(info.height));
         let rgb = raw.develop_linear(if half {
             Demosaic::HalfSize
         } else {
@@ -149,27 +169,35 @@ pub fn load_working(path: &Path, format: Format, max_side: Option<u32>) -> Resul
         let data: Vec<f32> = rgb.data.iter().map(|&v| v as f32 / 65535.0).collect();
         let img = Rgb32FImage::from_raw(rgb.width, rgb.height, data)
             .ok_or_else(|| Error::Other("LibRaw: tamanho de imagem inconsistente".into()))?;
-        (img, SourceKind::Raw)
+        Ok((img, SourceKind::Raw))
     } else {
         let mut img = crate::previews::open_raster(path)?.to_rgb32f();
         img.pixels_mut().for_each(|p| p.0 = p.0.map(srgb_to_linear));
-        (img, SourceKind::Raster)
-    };
-    let img = match max_side {
-        Some(m) if img.width().max(img.height()) > m => {
-            let s = m as f32 / img.width().max(img.height()) as f32;
-            let w = ((img.width() as f32 * s).round() as u32).max(1);
-            let h = ((img.height() as f32 * s).round() as u32).max(1);
-            image::imageops::resize(&img, w, h, FilterType::Triangle)
+        Ok((img, SourceKind::Raster))
+    }
+}
+
+/// Reduz (nunca amplia) para o lado maior caber em `max_side`, em espaço linear.
+pub fn fit_linear(img: Rgb32FImage, max_side: u32, filter: FilterType) -> Rgb32FImage {
+    let long = img.width().max(img.height());
+    if long <= max_side {
+        return img;
+    }
+    let s = max_side as f32 / long as f32;
+    let w = ((img.width() as f32 * s).round() as u32).max(1);
+    let h = ((img.height() as f32 * s).round() as u32).max(1);
+    image::imageops::resize(&img, w, h, filter)
+}
+
+impl WorkingImage {
+    pub fn from_linear(img: Rgb32FImage, kind: SourceKind) -> Self {
+        WorkingImage {
+            width: img.width(),
+            height: img.height(),
+            data: img.into_raw(),
+            kind,
         }
-        _ => img,
-    };
-    Ok(WorkingImage {
-        width: img.width(),
-        height: img.height(),
-        data: img.into_raw(),
-        kind,
-    })
+    }
 }
 
 /// Resultado de uma revelação: imagem sRGB 8 bits + histograma (256 R, 256 G, 256 B).

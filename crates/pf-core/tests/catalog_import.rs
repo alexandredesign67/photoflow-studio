@@ -450,3 +450,183 @@ fn edits_are_versioned_and_presets_apply() {
         assert_eq!(&std::fs::read(&p.abs_path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn export_job_writes_files_resumes_and_skips_unchanged() {
+    use pf_core::export::{ExportSettings, JobControl, Resize, RunOptions, run_export_job};
+    let fx = fixture();
+    let cat = Catalog::open(&fx.root.join("exp.pfcat")).unwrap();
+    let opts = ImportOptions {
+        source: fx.card.clone(),
+        mode: ImportMode::Reference,
+        event_id: None,
+        recursive: true,
+        skip_duplicates: true,
+    };
+    run_import(&cat, &opts, 2, no_cancel(), |_| {}).unwrap();
+    let ids: Vec<String> = cat
+        .list_photos(&PhotoQuery::default())
+        .unwrap()
+        .items
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let settings = ExportSettings {
+        quality: 85,
+        resize: Some(Resize {
+            mode: "long_edge".into(),
+            pixels: 32,
+        }),
+        rename: "evento_{seq}".into(),
+        ..Default::default()
+    };
+    let pid = cat.save_export_profile(None, "Teste", &settings).unwrap();
+    assert!(
+        cat.save_export_profile(None, "Teste", &settings).is_err(),
+        "nome repetido"
+    );
+    let dest = fx.root.join("saida");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("evento_0001.jpg"), b"existente").unwrap();
+
+    let run = |job: &str, skip: bool| {
+        let ro = RunOptions {
+            threads: 2,
+            available_memory: 0,
+            skip_unchanged: skip,
+        };
+        run_export_job(&cat, job, &ro, &JobControl::default(), |_| {}).unwrap()
+    };
+    let job = cat.create_export_job(&pid, &ids, &dest).unwrap();
+    assert_eq!(run(&job, false), "completed");
+    // Arquivo pré-existente intacto; a nova ganhou " (2)".
+    assert_eq!(
+        std::fs::read(dest.join("evento_0001.jpg")).unwrap(),
+        b"existente"
+    );
+    let img = image::open(dest.join("evento_0001 (2).jpg")).unwrap();
+    assert_eq!(img.width().max(img.height()), 32);
+    for n in 2..=4 {
+        assert!(dest.join(format!("evento_{n:04}.jpg")).is_file());
+    }
+    let jobs = cat.export_jobs(10).unwrap();
+    assert_eq!(
+        (jobs[0].done, jobs[0].failed, jobs[0].status.as_str()),
+        (4, 0, "completed")
+    );
+    assert!(
+        !std::fs::read_dir(&dest).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part"))
+    );
+
+    // Mesmo pedido com "pular iguais": nada é refeito.
+    let job2 = cat.create_export_job(&pid, &ids, &dest).unwrap();
+    assert_eq!(run(&job2, true), "completed");
+    let j2 = cat
+        .export_jobs(10)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == job2)
+        .unwrap();
+    assert_eq!((j2.skipped, j2.done), (4, 0));
+
+    // Pausa antes de começar e retomada.
+    let job3 = cat
+        .create_export_job(&pid, &ids[0..2], &fx.root.join("saida2"))
+        .unwrap();
+    let ctl = JobControl::default();
+    ctl.pause.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ro = RunOptions {
+        threads: 1,
+        available_memory: 0,
+        skip_unchanged: false,
+    };
+    assert_eq!(
+        run_export_job(&cat, &job3, &ro, &ctl, |_| {}).unwrap(),
+        "paused"
+    );
+    cat.resume_export_job(&job3).unwrap();
+    assert_eq!(
+        cat.next_queued_export().unwrap().as_deref(),
+        Some(job3.as_str())
+    );
+    assert_eq!(run(&job3, false), "completed");
+    assert_eq!(
+        std::fs::read_dir(fx.root.join("saida2")).unwrap().count(),
+        2
+    );
+
+    // Resolução, nitidez de saída e limite de tamanho.
+    let small = cat
+        .save_export_profile(
+            None,
+            "Pequeno",
+            &ExportSettings {
+                resize: Some(Resize {
+                    mode: "long_edge".into(),
+                    pixels: 600,
+                }),
+                allow_upscale: true,
+                dpi: 300,
+                sharpen: Some(pf_core::export::OutputSharpen::default()),
+                max_kb: Some(12),
+                rename: "pequeno_{seq}".into(),
+                ..settings.clone()
+            },
+        )
+        .unwrap();
+    let job5 = cat
+        .create_export_job(&small, &ids[0..1], &fx.root.join("saida3"))
+        .unwrap();
+    assert_eq!(run(&job5, false), "completed");
+    let bytes = std::fs::read(fx.root.join("saida3").join("pequeno_0001.jpg")).unwrap();
+    assert!(bytes.len() <= 12 * 1024, "{} bytes", bytes.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fx.root.join("saida3").join("pequeno_0001.jpg"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+    let j = bytes.windows(5).position(|w| w == b"JFIF\0").unwrap();
+    assert_eq!(bytes[j + 7], 1, "unidade: polegadas");
+    assert_eq!(u16::from_be_bytes([bytes[j + 8], bytes[j + 9]]), 300);
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(img.width().max(img.height()), 600);
+
+    // Perfil de marca d'água sem imagem configurada: o trabalho falha com mensagem clara.
+    let wm = cat
+        .save_export_profile(
+            None,
+            "Com marca",
+            &ExportSettings {
+                watermark: true,
+                ..settings
+            },
+        )
+        .unwrap();
+    let job4 = cat.create_export_job(&wm, &ids[0..1], &dest).unwrap();
+    let ro = RunOptions {
+        threads: 1,
+        available_memory: 0,
+        skip_unchanged: false,
+    };
+    let err = run_export_job(&cat, &job4, &ro, &JobControl::default(), |_| {}).unwrap_err();
+    assert!(err.to_string().contains("marca d'água"), "{err}");
+    assert!(
+        cat.delete_export_profile(
+            &cat.export_profiles()
+                .unwrap()
+                .iter()
+                .find(|p| p.builtin)
+                .unwrap()
+                .id
+        )
+        .is_err()
+    );
+}

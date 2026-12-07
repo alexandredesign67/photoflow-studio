@@ -88,6 +88,7 @@ pub fn open_catalog(app: AppHandle, state: State<AppState>, path: String) -> Cmd
         .save_prefs(&prefs)
         .map_err(|e| CmdError::Msg(format!("não foi possível salvar preferências: {e}")))?;
     crate::previews::request_previews(&app);
+    crate::export::ensure_worker(&app);
     Ok(shown)
 }
 

@@ -3138,6 +3138,7 @@ dependencies = [
 name = "photoflow-studio"
 version = "0.1.0"
 dependencies = [
+ "image",
  "pf-core",
  "serde",
  "serde_json",

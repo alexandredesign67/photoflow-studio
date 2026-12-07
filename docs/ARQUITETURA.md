@@ -200,9 +200,45 @@ Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoo
 | Codificar JPEG para a tela | 50–80 ms |
 | Sincronizar 407 fotos (7 CR3 + 400 JPEG pequenos), app em dev | < 1 min |
 
-Ainda **não** existe: recorte/endireitar, curva de tons livre, HSL, nitidez, redução de ruído, correção de lente e máscaras. Também falta revelação em resolução total, que entra na exportação (Fase 5). O zoom do Culling continua sendo a prévia de 2048 px.
+Ainda **não** existe: recorte/endireitar, curva de tons livre, HSL, nitidez, redução de ruído, correção de lente e máscaras. A revelação em resolução total é feita na exportação (Fase 5). O zoom do Culling continua sendo a prévia de 2048 px.
 
-## 10. Fase 1: o que está pronto e testado
+## 10. Fase 5: Exportação
+
+**Motor** (`crates/pf-core/src/export.rs`). Cada foto é revelada **a partir do original** com a edição atual, em resolução total ou, se a saída couber em metade do sensor, em meia resolução (mais rápido). Redimensionamento Lanczos no espaço linear, depois a revelação, nitidez de saída, marca d'água e JPEG.
+
+**Perfil** (`export_profiles`, JSON):
+
+| Grupo | Opções |
+|---|---|
+| Dimensionamento | Redimensionar para ajustar: aresta longa, aresta curta, largura ou altura, em pixels; "Não ampliar"; resolução em ppi (só informa o tamanho de impressão no arquivo, não muda os pixels) |
+| Nitidez da saída | Tela, papel fosco ou papel brilhante × baixa, padrão ou alta. Máscara de nitidez só na luminância, com limiar para não realçar o ruído de áreas lisas |
+| Arquivo | JPEG, qualidade 10–100, limitar tamanho do arquivo a N K (busca binária da maior qualidade que cabe; erro claro se nem a qualidade 10 couber) |
+| Metadados | EXIF (câmera, lente, exposição, data), autor e direitos autorais (campos IPTC Core gravados em XMP), estrelas e evento (XMP). GPS nunca é gravado |
+| Nome | Padrão com `{original}` `{seq}` `{date}` `{time}` `{event}` `{camera}` `{rating}`; caracteres e nomes proibidos no Windows são trocados |
+
+Quatro perfis vêm prontos (Esportivo Full, Entrega HD, Instagram, Sem marca d'água); podem ser editados, não excluídos. Marca d'água (PNG com transparência, 9 posições, tamanho, opacidade, margem) e autoria ficam no catálogo, com prévia ao vivo.
+
+**Fila:** cada trabalho guarda uma cópia do perfil e o estado de cada foto. Um trabalho por vez, fotos em paralelo limitadas pela memória (~0,8 GB por foto em resolução total, ~0,25 GB em meia). Pausar, cancelar, retomar (as prontas não são refeitas); se o app fechar no meio, o trabalho fica "interrompido" e pode ser retomado.
+
+**Gravação segura:** arquivo temporário na pasta de destino, `fsync`, renomeação **sem sobrescrever** (nome existente ganha " (2)"); permissão 0644 no Linux/macOS. Os originais nunca são abertos para escrita.
+
+**Exportação inteligente:** opção de pular fotos já exportadas para a mesma pasta com a mesma edição e a mesma configuração (perfil + marca d'água + autoria), cujo arquivo ainda existe.
+
+**Medido** (Xeon 4 núcleos, build release, CR3 da SL3 6000×4000, 1 thread por foto; `--example export_bench`):
+
+| Perfil | Tempo por foto | Arquivo |
+|---|---|---|
+| Resolução total, q92 | ~2,9 s | 5,7 MB |
+| Aresta longa 2048, q90 | ~0,70 s | 0,6 MB |
+| Aresta longa 1350, q88 | ~0,60 s | 0,3 MB |
+| Aresta longa 3450, q81, nitidez tela | ~2,9 s | 1,0 MB |
+| Aresta longa 3450, q90, nitidez, até 1000 K | ~4,0 s | ≤ 1000 K |
+
+Com mais núcleos, várias fotos andam ao mesmo tempo. No Ryzen 5 5600G ainda não foi medido.
+
+**Ainda não existe:** TIFF/PNG/DNG de saída, espaços de cor além de sRGB (Display P3, Adobe RGB), 16 bits, saída HDR, marca d'água de texto, tamanho em cm/polegadas e perfis ICC embutidos (o arquivo é sRGB sem ICC, que navegadores e redes sociais tratam como sRGB).
+
+## 11. Fase 1: o que está pronto e testado
 
 - Abrir/criar catálogo (`.pfcat`), lembrar o último, fechar.
 - **Importação** paralela de pasta ou cartão:
@@ -220,7 +256,7 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 - App real aberto em tela virtual e operado: importação de 402 arquivos (400 importados, 1 duplicata, 1 falso rejeitado), busca, seleção, backup e integridade.
 - Benchmark sintético (JPEGs de ~65 KB já em cache): 402 arquivos em 0,17 s. **Não representa um cartão real**: o tempo real será dominado pela leitura do cartão e do tamanho dos CR3 (~25–30 MB). Medir no hardware de referência com `import_bench`.
 
-## 11. Roadmap
+## 12. Roadmap
 
 | Fase | Entrega |
 |---|---|
@@ -228,10 +264,11 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 | 2 | Validação LibRaw com CR3 da SL3 → decodificação, miniaturas e cache de previews ✅ (falta validar com ISO alto do fotógrafo) |
 | 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos ✅ |
 | 4 | Develop: motor não destrutivo, presets ✅ (primeira etapa: tom e cor; recorte, HSL, nitidez e ruído pendentes) |
-| 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica |
+| 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica ✅ |
+| 4b | Develop, segunda etapa: curva de tons, HSL, correção de cores, nitidez, redução de ruído, zoom 1:1 do RAW |
 | 6 | Aceleração por hardware (wgpu), Hardware Monitor completo (GPU), Benchmarks |
 
-## 12. Riscos
+## 13. Riscos
 
 | Risco | Mitigação |
 |---|---|

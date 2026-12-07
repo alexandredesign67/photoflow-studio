@@ -23,6 +23,7 @@ pub struct AppState {
     pub previews: Mutex<crate::previews::PreviewCtl>,
     /// Imagem de trabalho da foto aberta no Develop.
     pub develop: Mutex<crate::develop::WorkingCache>,
+    pub export: Mutex<crate::export::ExportCtl>,
 }
 
 impl AppState {
@@ -37,6 +38,7 @@ impl AppState {
             hardware: pf_core::hardware::detect(),
             previews: Mutex::new(Default::default()),
             develop: Mutex::new(None),
+            export: Mutex::new(Default::default()),
         }
     }
 

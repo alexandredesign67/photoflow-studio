@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod develop;
 pub mod error;
+pub mod export;
 pub mod formats;
 pub mod hardware;
 pub mod import;
