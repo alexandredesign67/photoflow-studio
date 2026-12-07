@@ -23,6 +23,10 @@ strip = true
 [profile.dev.package."*"]
 opt-level = 2
 
+# O motor de revelação roda pixel a pixel: sem otimização a edição fica lenta demais até em dev.
+[profile.dev.package.pf-core]
+opt-level = 2
+
 # LibRaw com build.rs corrigido para MSVC (ver vendor/libraw_rs_vendor/PHOTOFLOW.md)
 [patch.crates-io]
 libraw_rs_vendor = { path = "vendor/libraw_rs_vendor" }

@@ -47,7 +47,25 @@ export type PhotoRow = {
   content_hash: string;
   thumb_path: string | null;
   preview_path: string | null;
+  edit_version: number | null;
 };
+
+export type DevelopParams = {
+  version: number;
+  temp: number;
+  tint: number;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  vibrance: number;
+  saturation: number;
+};
+export type DevelopOpen = { params: DevelopParams; version: number | null; width: number; height: number; isRaw: boolean };
+export type EditRow = { version: number; params: DevelopParams; label: string; created_at: string };
+export type PresetRow = { id: string; name: string; group_name: string; params: DevelopParams; created_at: string };
 
 export type PreviewProgress = { total: number; done: number; errors: number };
 export type PreviewReport = { generated: number; errors: [string, string][]; durationMs: number; cancelled: boolean };
@@ -132,6 +150,18 @@ export const api = {
   setRating: (photoIds: string[], rating: number) => invoke<number>("set_rating", { photoIds, rating }),
   setFlag: (photoIds: string[], flag: -1 | 0 | 1) => invoke<number>("set_flag", { photoIds, flag }),
   cullCounts: (query: PhotoQuery) => invoke<CullCounts>("cull_counts", { query }),
+  developOpen: (photoId: string) => invoke<DevelopOpen>("develop_open", { photoId }),
+  /** Histograma (768 contagens: R, G, B) + JPEG da revelação. */
+  developRender: async (photoId: string, params: DevelopParams) => {
+    const buf = await invoke<ArrayBuffer>("develop_render", { photoId, params });
+    return { histogram: new Uint32Array(buf.slice(0, 3072)), jpeg: new Blob([buf.slice(3072)], { type: "image/jpeg" }) };
+  },
+  developSave: (photoId: string, params: DevelopParams, label: string) => invoke<{ version: number; thumbPath: string | null; previewPath: string | null } | null>("develop_save", { photoId, params, label }),
+  editHistory: (photoId: string) => invoke<EditRow[]>("edit_history", { photoId }),
+  presets: () => invoke<PresetRow[]>("list_presets"),
+  createPreset: (name: string, group: string, params: DevelopParams) => invoke<PresetRow>("create_preset", { name, group, params }),
+  deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+  applyEdit: (photoIds: string[], params: DevelopParams, label: string) => invoke<number>("apply_edit", { photoIds, params, label }),
   photos: (query: PhotoQuery) => invoke<{ total: number; items: PhotoRow[] }>("list_photos", { query }),
   importSessions: () => invoke<ImportSession[]>("list_import_sessions"),
   startImport: (options: ImportOptions) => invoke<void>("start_import", { options }),

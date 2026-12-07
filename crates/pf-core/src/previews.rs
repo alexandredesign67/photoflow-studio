@@ -212,7 +212,8 @@ fn orient_exif(mut img: DynamicImage, orientation: Option<i64>) -> DynamicImage 
     img
 }
 
-fn load_raster(src: &Path) -> Result<DynamicImage> {
+/// Abre JPEG/PNG/TIFF com a orientação EXIF aplicada, na profundidade original.
+pub(crate) fn open_raster(src: &Path) -> Result<DynamicImage> {
     let reader = ImageReader::open(src)
         .map_err(|e| Error::io(src, e))?
         .with_guessed_format()
@@ -225,8 +226,38 @@ fn load_raster(src: &Path) -> Result<DynamicImage> {
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
+    Ok(img)
+}
+
+fn load_raster(src: &Path) -> Result<DynamicImage> {
     // 16 bits / alfa: a prévia é sempre RGB 8 bits.
-    Ok(DynamicImage::ImageRgb8(img.to_rgb8()))
+    Ok(DynamicImage::ImageRgb8(open_raster(src)?.to_rgb8()))
+}
+
+/// Caminho relativo, largura e altura de uma prévia gravada.
+pub type PreviewFile = (String, u32, u32);
+
+/// Grava as prévias (padrão + miniatura) a partir de uma revelação do PhotoFlow.
+/// Cada versão de edição tem nome próprio, para a interface não exibir a imagem antiga
+/// guardada em cache; a anterior é apagada por quem chama, depois de registrar a nova.
+pub fn write_edited(
+    dir: &Path,
+    photo_id: &str,
+    version: i64,
+    img: &image::RgbImage,
+) -> Result<(PreviewFile, PreviewFile)> {
+    let (std_rel, thumb_rel) = relative_paths(photo_id);
+    let std_rel = std_rel.replace("-s.jpg", &format!("-s-v{version}.jpg"));
+    let thumb_rel = thumb_rel.replace("-t.jpg", &format!("-t-v{version}.jpg"));
+    let img = DynamicImage::ImageRgb8(img.clone());
+    let standard = fit(&img, STANDARD_SIDE, FilterType::CatmullRom);
+    let thumb = fit(&standard, THUMB_SIDE, FilterType::Triangle);
+    write_jpeg(&standard, &dir.join(&std_rel))?;
+    write_jpeg(&thumb, &dir.join(&thumb_rel))?;
+    Ok((
+        (std_rel, standard.width(), standard.height()),
+        (thumb_rel, thumb.width(), thumb.height()),
+    ))
 }
 
 fn fit(img: &DynamicImage, side: u32, filter: FilterType) -> DynamicImage {

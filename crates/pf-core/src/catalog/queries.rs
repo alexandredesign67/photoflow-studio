@@ -49,6 +49,8 @@ pub struct PhotoRow {
     /// Caminhos absolutos das prévias (None enquanto não forem geradas).
     pub thumb_path: Option<String>,
     pub preview_path: Option<String>,
+    /// Versão de edição atual (None = nunca revelada no PhotoFlow).
+    pub edit_version: Option<i64>,
 }
 
 /// Foto que precisa de prévia.
@@ -379,7 +381,8 @@ impl Catalog {
                     p.camera_model, p.lens, p.iso, p.exposure_time, p.f_number, p.focal_length, p.width, p.height,
                     p.rating, p.flag, p.event_id, p.missing, p.content_hash,
                     (SELECT v.cache_path FROM previews v WHERE v.photo_id = p.id AND v.size = 'thumb' AND v.content_hash = p.content_hash),
-                    (SELECT v.cache_path FROM previews v WHERE v.photo_id = p.id AND v.size = 'standard' AND v.content_hash = p.content_hash)
+                    (SELECT v.cache_path FROM previews v WHERE v.photo_id = p.id AND v.size = 'standard' AND v.content_hash = p.content_hash),
+                    p.current_edit_version
              FROM photos p JOIN folders f ON f.id = p.folder_id
              WHERE {where_sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}"
         );
@@ -415,6 +418,7 @@ impl Catalog {
                     content_hash: r.get(21)?,
                     thumb_path: abs(r.get(22)?),
                     preview_path: abs(r.get(23)?),
+                    edit_version: r.get(24)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -599,7 +603,7 @@ impl Catalog {
             let mut up = tx.prepare(
                 "INSERT INTO previews (photo_id, size, content_hash, edit_version, cache_path, width, height, created_at)
                  VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (photo_id, size) DO UPDATE SET content_hash = excluded.content_hash,
+                 ON CONFLICT (photo_id, size) DO UPDATE SET content_hash = excluded.content_hash, edit_version = NULL,
                    cache_path = excluded.cache_path, width = excluded.width, height = excluded.height, created_at = excluded.created_at",
             )?;
             let mut dims = tx.prepare("UPDATE photos SET width = ?2, height = ?3 WHERE id = ?1")?;

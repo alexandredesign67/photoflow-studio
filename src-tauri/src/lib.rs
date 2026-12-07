@@ -2,6 +2,7 @@
 //! Nenhuma regra de negócio aqui; apenas estado, threads e eventos.
 
 mod commands;
+mod develop;
 mod previews;
 mod state;
 
@@ -47,6 +48,14 @@ pub fn run() {
             commands::get_setting,
             commands::set_setting,
             commands::raw_engine_info,
+            develop::develop_open,
+            develop::develop_render,
+            develop::develop_save,
+            develop::edit_history,
+            develop::list_presets,
+            develop::create_preset,
+            develop::delete_preset,
+            develop::apply_edit,
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o PhotoFlow Studio");

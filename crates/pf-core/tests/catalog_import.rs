@@ -357,3 +357,96 @@ fn culling_marks_persist_and_filter() {
     assert_eq!(five.items[0].id, ids[0]);
     assert_eq!(five.items[0].flag, 1);
 }
+
+#[test]
+fn edits_are_versioned_and_presets_apply() {
+    use pf_core::develop::{DevelopParams, rerender_previews};
+    let fx = fixture();
+    let cat = Catalog::open(&fx.root.join("dev.pfcat")).unwrap();
+    let opts = ImportOptions {
+        source: fx.card.clone(),
+        mode: ImportMode::Reference,
+        event_id: None,
+        recursive: true,
+        skip_duplicates: true,
+    };
+    run_import(&cat, &opts, 2, no_cancel(), |_| {}).unwrap();
+    let all = cat.list_photos(&PhotoQuery::default()).unwrap();
+    let ids: Vec<String> = all.items.iter().map(|p| p.id.clone()).collect();
+    let originals: Vec<Vec<u8>> = all
+        .items
+        .iter()
+        .map(|p| std::fs::read(&p.abs_path).unwrap())
+        .collect();
+
+    // Ajuste zerado em foto sem edição: nada a gravar.
+    assert!(
+        cat.save_edit(&ids[0..1], &DevelopParams::default(), "x")
+            .unwrap()
+            .is_empty()
+    );
+
+    let p1 = DevelopParams {
+        exposure: 0.7,
+        contrast: 20.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        cat.save_edit(&ids[0..1], &p1, "Exposição").unwrap(),
+        vec![(ids[0].clone(), 1)]
+    );
+    assert!(
+        cat.save_edit(&ids[0..1], &p1, "igual").unwrap().is_empty(),
+        "sem mudança"
+    );
+    let p2 = DevelopParams {
+        exposure: -0.3,
+        ..Default::default()
+    };
+    assert_eq!(cat.save_edit(&ids[0..1], &p2, "Exposição").unwrap()[0].1, 2);
+    let hist = cat.edit_history(&ids[0]).unwrap();
+    assert_eq!(
+        hist.iter().map(|h| h.version).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(cat.current_edit(&ids[0]).unwrap().unwrap().params, p2);
+    // Restaurar a versão 1 cria a versão 3 (o histórico não é reescrito).
+    assert_eq!(
+        cat.save_edit(&ids[0..1], &hist[1].params, "Restaurado")
+            .unwrap()[0]
+            .1,
+        3
+    );
+    assert!(cat.current_edit(&ids[1]).unwrap().is_none());
+
+    // Preset aplicado a várias fotos.
+    let preset = cat.create_preset("Noturno", "Esporte", &p1).unwrap();
+    assert!(cat.create_preset("  ", "", &p1).is_err());
+    assert_eq!(cat.list_presets().unwrap().len(), 1);
+    let changed = cat
+        .save_edit(
+            &ids[1..4],
+            &cat.preset(&preset.id).unwrap().params,
+            "Preset Noturno",
+        )
+        .unwrap();
+    assert_eq!(changed.len(), 3);
+
+    // Prévias refeitas a partir da revelação, com caminho novo por versão.
+    let errs = rerender_previews(&cat, &ids, 2, |_, _| {}).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let after = cat.list_photos(&PhotoQuery::default()).unwrap();
+    for p in &after.items {
+        assert!(p.edit_version.is_some());
+        let t = p.thumb_path.as_deref().unwrap();
+        assert!(t.contains("-t-v"), "{t}");
+        assert!(Path::new(t).is_file());
+    }
+    cat.delete_preset(&preset.id).unwrap();
+    assert!(cat.list_presets().unwrap().is_empty());
+
+    // Originais intactos.
+    for (p, bytes) in all.items.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(&p.abs_path).unwrap(), bytes);
+    }
+}

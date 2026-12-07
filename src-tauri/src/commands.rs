@@ -26,9 +26,9 @@ impl Serialize for CmdError {
     }
 }
 
-type CmdResult<T> = Result<T, CmdError>;
+pub(crate) type CmdResult<T> = Result<T, CmdError>;
 
-fn with_catalog<T>(
+pub(crate) fn with_catalog<T>(
     state: &AppState,
     f: impl FnOnce(&Catalog) -> pf_core::Result<T>,
 ) -> CmdResult<T> {

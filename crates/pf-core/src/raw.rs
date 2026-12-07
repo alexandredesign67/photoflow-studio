@@ -217,9 +217,25 @@ impl RawFile {
     /// sem brilho automático). Serve para validar a decodificação; o motor de revelação
     /// próprio (Fase 4) parte dos dados do sensor, não desta saída.
     pub fn develop(&mut self, demosaic: Demosaic) -> Result<Rgb16> {
+        self.develop_with(demosaic, false)
+    }
+
+    /// Como [`develop`](Self::develop), mas com saída **linear** (sem curva gama do sRGB,
+    /// sem recuperação de realces): ponto de partida do motor de revelação do PhotoFlow.
+    /// Primárias sRGB, balanço de branco da câmera; 65535 = saturação do sensor.
+    pub fn develop_linear(&mut self, demosaic: Demosaic) -> Result<Rgb16> {
+        self.develop_with(demosaic, true)
+    }
+
+    fn develop_with(&mut self, demosaic: Demosaic, linear: bool) -> Result<Rgb16> {
         // SAFETY: parâmetros são campos simples da struct do LibRaw.
         unsafe {
             let p = &mut (*self.lr.as_ptr()).params;
+            if linear {
+                p.gamm[0] = 1.0;
+                p.gamm[1] = 1.0;
+                p.highlight = 0;
+            }
             p.use_camera_wb = 1;
             p.use_camera_matrix = 1;
             p.output_color = 1; // sRGB

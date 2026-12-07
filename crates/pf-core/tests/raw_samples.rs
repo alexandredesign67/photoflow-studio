@@ -74,3 +74,28 @@ fn sl3_cr3_metadata_preview_and_decode() {
         }
     }
 }
+
+#[test]
+fn sl3_cr3_develop_engine() {
+    use pf_core::develop::{DevelopParams, WORKING_SIDE, load_working, render};
+    use pf_core::formats::Format;
+    let Some(files) = samples() else {
+        eprintln!("PF_RAW_SAMPLES não definido: teste pulado");
+        return;
+    };
+    for f in files {
+        let w = load_working(&f, Format::Cr3, Some(WORKING_SIDE)).unwrap();
+        assert_eq!(w.width.max(w.height), WORKING_SIDE, "{}", f.display());
+        let mean = |p: &DevelopParams| {
+            let r = render(&w, p);
+            let px = r.image.as_raw();
+            px.iter().map(|&v| v as f64).sum::<f64>() / px.len() as f64
+        };
+        let base = mean(&DevelopParams::default());
+        // Calibrado para ficar perto do JPEG da câmera (média ~110–125 nas amostras).
+        assert!((70.0..170.0).contains(&base), "{}: média {base}", f.display());
+        let up = mean(&DevelopParams { exposure: 1.0, ..Default::default() });
+        let down = mean(&DevelopParams { exposure: -1.0, ..Default::default() });
+        assert!(up > base + 10.0 && down < base - 10.0, "{}: {down} {base} {up}", f.display());
+    }
+}

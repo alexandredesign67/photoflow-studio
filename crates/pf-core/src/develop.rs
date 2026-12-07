@@ -1,0 +1,556 @@
+//! Motor de revelação do PhotoFlow (não destrutivo).
+//!
+//! - O original só é lido. Os ajustes são um JSON versionado ([`DevelopParams`]) guardado
+//!   no catálogo; a imagem é refeita a partir do arquivo sempre que preciso.
+//! - RAW: o LibRaw entrega os dados do sensor já demosaicados, com o balanço de branco da
+//!   câmera, em **RGB linear** (primárias sRGB). Os ajustes trabalham nesse espaço linear,
+//!   em ponto flutuante, e só no fim a imagem é codificada em sRGB 8 bits.
+//! - JPEG/PNG/TIFF: decodificados e convertidos para linear; com os ajustes zerados a
+//!   saída reproduz o arquivo.
+//! - A edição interativa usa uma "imagem de trabalho" reduzida (lado maior
+//!   [`WORKING_SIDE`]) mantida em memória; a exportação em resolução total (Fase 5) usa o
+//!   mesmo [`render`] sobre a imagem inteira.
+use std::path::Path;
+
+use image::imageops::FilterType;
+use image::{Rgb32FImage, RgbImage};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::formats::Format;
+use crate::raw::{Demosaic, RawFile};
+
+/// Versão do formato dos parâmetros (gravada junto com cada edição).
+pub const PARAMS_VERSION: u32 = 1;
+/// Lado maior da imagem de trabalho usada na edição interativa.
+pub const WORKING_SIDE: u32 = 2048;
+
+/// Exposição base aplicada aos RAW (em EV) para o brilho médio, com os ajustes zerados,
+/// ficar próximo do JPEG que a câmera gravou. Medido nas amostras da SL3 com
+/// `cargo run --release -p pf-core --example develop_probe` (ver docs/ARQUITETURA.md).
+pub const RAW_BASELINE_EV: f32 = 1.5;
+/// Contraste base dos RAW (multiplicador em torno do cinza médio, em escala de stops).
+/// Os dados lineares do sensor são "planos"; a câmera também aplica uma curva em S.
+pub const RAW_BASE_CONTRAST: f32 = 1.25;
+
+/// Ajustes de revelação. Todos os controles valem 0 por padrão (= sem ajuste).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DevelopParams {
+    pub version: u32,
+    /// Temperatura relativa ao balanço da câmera: −100 (mais frio) … +100 (mais quente).
+    pub temp: f32,
+    /// Matiz relativo: −100 (mais verde) … +100 (mais magenta).
+    pub tint: f32,
+    /// Exposição em EV: −5 … +5.
+    pub exposure: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    pub vibrance: f32,
+    pub saturation: f32,
+}
+
+impl Default for DevelopParams {
+    fn default() -> Self {
+        DevelopParams {
+            version: PARAMS_VERSION,
+            temp: 0.0,
+            tint: 0.0,
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            vibrance: 0.0,
+            saturation: 0.0,
+        }
+    }
+}
+
+impl DevelopParams {
+    /// Valores dentro das faixas válidas (NaN vira 0). Usado antes de gravar ou renderizar.
+    pub fn sanitized(&self) -> Self {
+        let c = |v: f32, lim: f32| {
+            if v.is_finite() {
+                v.clamp(-lim, lim)
+            } else {
+                0.0
+            }
+        };
+        DevelopParams {
+            version: PARAMS_VERSION,
+            temp: c(self.temp, 100.0),
+            tint: c(self.tint, 100.0),
+            exposure: c(self.exposure, 5.0),
+            contrast: c(self.contrast, 100.0),
+            highlights: c(self.highlights, 100.0),
+            shadows: c(self.shadows, 100.0),
+            whites: c(self.whites, 100.0),
+            blacks: c(self.blacks, 100.0),
+            vibrance: c(self.vibrance, 100.0),
+            saturation: c(self.saturation, 100.0),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.sanitized() == DevelopParams::default()
+    }
+
+    /// Lê o JSON gravado no catálogo; campos ausentes ficam no padrão.
+    pub fn from_json(s: &str) -> Result<Self> {
+        let p: DevelopParams =
+            serde_json::from_str(s).map_err(|e| Error::Other(format!("ajustes inválidos: {e}")))?;
+        if p.version > PARAMS_VERSION {
+            return Err(Error::Other(format!(
+                "ajustes gravados por uma versão mais nova do PhotoFlow (formato {})",
+                p.version
+            )));
+        }
+        Ok(p.sanitized())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&self.sanitized()).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Raw,
+    Raster,
+}
+
+/// Imagem de trabalho: RGB linear (primárias sRGB), 0 = preto, 1 = branco de referência.
+pub struct WorkingImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+    pub kind: SourceKind,
+}
+
+/// Lê o original e prepara a imagem de trabalho com lado maior até `max_side`
+/// (`None` = resolução total, com demosaico AHD nos RAW).
+pub fn load_working(path: &Path, format: Format, max_side: Option<u32>) -> Result<WorkingImage> {
+    let (img, kind) = if format.is_raw() {
+        let mut raw = RawFile::open(path)?;
+        // Metade da resolução do sensor (sem interpolação) já passa de WORKING_SIDE nas
+        // câmeras atuais e é bem mais rápida que o AHD.
+        let half = max_side.is_some_and(|m| m * 2 <= raw.info().width.max(raw.info().height));
+        let rgb = raw.develop_linear(if half {
+            Demosaic::HalfSize
+        } else {
+            Demosaic::Ahd
+        })?;
+        let data: Vec<f32> = rgb.data.iter().map(|&v| v as f32 / 65535.0).collect();
+        let img = Rgb32FImage::from_raw(rgb.width, rgb.height, data)
+            .ok_or_else(|| Error::Other("LibRaw: tamanho de imagem inconsistente".into()))?;
+        (img, SourceKind::Raw)
+    } else {
+        let mut img = crate::previews::open_raster(path)?.to_rgb32f();
+        img.pixels_mut().for_each(|p| p.0 = p.0.map(srgb_to_linear));
+        (img, SourceKind::Raster)
+    };
+    let img = match max_side {
+        Some(m) if img.width().max(img.height()) > m => {
+            let s = m as f32 / img.width().max(img.height()) as f32;
+            let w = ((img.width() as f32 * s).round() as u32).max(1);
+            let h = ((img.height() as f32 * s).round() as u32).max(1);
+            image::imageops::resize(&img, w, h, FilterType::Triangle)
+        }
+        _ => img,
+    };
+    Ok(WorkingImage {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+        kind,
+    })
+}
+
+/// Resultado de uma revelação: imagem sRGB 8 bits + histograma (256 R, 256 G, 256 B).
+pub struct Rendered {
+    pub image: RgbImage,
+    pub histogram: Vec<u32>,
+}
+
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+const LUT_MIN: f32 = -16.0;
+const LUT_MAX: f32 = 8.0;
+const LUT_N: usize = 4096;
+const MID_GREY: f32 = 0.18;
+
+/// Curva tonal sobre a luminância, em stops a partir do cinza médio.
+/// Devolve o ganho (Y'/Y) para cada posição da tabela.
+fn tone_lut(p: &DevelopParams, base_contrast: f32) -> Vec<f32> {
+    let c = p.contrast / 100.0;
+    let h = p.highlights / 100.0;
+    let s = p.shadows / 100.0;
+    let w = p.whites / 100.0;
+    let b = p.blacks / 100.0;
+    (0..LUT_N)
+        .map(|i| {
+            let l0 = LUT_MIN + (LUT_MAX - LUT_MIN) * i as f32 / (LUT_N - 1) as f32;
+            let mut l = l0 * base_contrast * (1.0 + 0.45 * c);
+            // Realces: do cinza médio até perto do branco.
+            l += 1.2 * h * smooth(-0.5, 2.3, l);
+            // Sombras: abaixo do cinza médio.
+            l += 1.4 * s * (1.0 - smooth(-4.5, 0.3, l));
+            // Brancos: só o topo da escala.
+            l += 0.8 * w * smooth(0.5, 2.6, l);
+            let mut y = MID_GREY * l.exp2();
+            // Pretos: desloca o fundo da escala (negativo fecha, positivo abre).
+            y += b * 0.012 * (1.0 - smooth(-7.0, -2.0, l));
+            let y0 = MID_GREY * l0.exp2();
+            y.max(0.0) / y0
+        })
+        .collect()
+}
+
+#[inline]
+fn lut_gain(lut: &[f32], y: f32) -> f32 {
+    let l = (y.max(1e-7) / MID_GREY).log2();
+    let x =
+        ((l - LUT_MIN) / (LUT_MAX - LUT_MIN) * (LUT_N - 1) as f32).clamp(0.0, (LUT_N - 1) as f32);
+    let i = x as usize;
+    let f = x - i as f32;
+    let a = lut[i];
+    let b = lut[(i + 1).min(LUT_N - 1)];
+    a + (b - a) * f
+}
+
+const ENC_N: usize = 16384;
+
+fn encode_lut() -> Vec<u8> {
+    (0..ENC_N)
+        .map(|i| (linear_to_srgb(i as f32 / (ENC_N - 1) as f32) * 255.0).round() as u8)
+        .collect()
+}
+
+pub fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn linear_to_srgb(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Compressão suave acima de `KNEE` (só RAW): realces fortes chegam ao branco sem corte seco.
+const KNEE: f32 = 0.85;
+#[inline]
+fn shoulder(x: f32) -> f32 {
+    if x <= KNEE {
+        x
+    } else {
+        KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp())
+    }
+}
+
+/// Aplica os ajustes à imagem de trabalho.
+pub fn render(img: &WorkingImage, params: &DevelopParams) -> Rendered {
+    if img.kind == SourceKind::Raw {
+        render_with_base(img, params, RAW_BASELINE_EV, RAW_BASE_CONTRAST)
+    } else {
+        render_with_base(img, params, 0.0, 1.0)
+    }
+}
+
+/// [`render`] com exposição e contraste base explícitos (usado na calibração).
+#[doc(hidden)]
+pub fn render_with_base(
+    img: &WorkingImage,
+    params: &DevelopParams,
+    baseline: f32,
+    base_contrast: f32,
+) -> Rendered {
+    let p = params.sanitized();
+    let raw = img.kind == SourceKind::Raw;
+    // Balanço de branco relativo: multiplicadores por canal com luminância preservada.
+    let kt = p.temp / 100.0;
+    let kn = p.tint / 100.0;
+    let (mr, mg, mb) = ((0.35 * kt).exp2(), (-0.30 * kn).exp2(), (-0.35 * kt).exp2());
+    let norm = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+    let gain = (p.exposure + baseline).exp2() / norm;
+    let (mr, mg, mb) = (mr * gain, mg * gain, mb * gain);
+
+    let identity_tone = !raw
+        && [p.contrast, p.highlights, p.shadows, p.whites, p.blacks]
+            .iter()
+            .all(|v| *v == 0.0);
+    let lut = tone_lut(&p, base_contrast);
+    let enc = encode_lut();
+    let sat = 1.0 + p.saturation / 100.0;
+    let vib = p.vibrance / 100.0;
+
+    let w = img.width as usize;
+    let mut out = vec![0u8; w * img.height as usize * 3];
+    const ROWS: usize = 16;
+    let histogram = out
+        .par_chunks_mut(w * 3 * ROWS)
+        .zip(img.data.par_chunks(w * 3 * ROWS))
+        .map(|(dst, src)| {
+            let mut hist = vec![0u32; 768];
+            for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                let (mut r, mut g, mut b) = (i[0] * mr, i[1] * mg, i[2] * mb);
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                if !identity_tone {
+                    let k = lut_gain(&lut, y);
+                    r *= k;
+                    g *= k;
+                    b *= k;
+                }
+                if sat != 1.0 || vib != 0.0 {
+                    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let mx = r.max(g).max(b);
+                    let mn = r.min(g).min(b);
+                    let s = if mx > 1e-6 { (mx - mn) / mx } else { 0.0 };
+                    let f = (sat * (1.0 + vib * (1.0 - s))).max(0.0);
+                    r = (y + (r - y) * f).max(0.0);
+                    g = (y + (g - y) * f).max(0.0);
+                    b = (y + (b - y) * f).max(0.0);
+                }
+                if raw {
+                    r = shoulder(r);
+                    g = shoulder(g);
+                    b = shoulder(b);
+                }
+                let e = |v: f32| enc[(v.clamp(0.0, 1.0) * (ENC_N - 1) as f32 + 0.5) as usize];
+                let (er, eg, eb) = (e(r), e(g), e(b));
+                o[0] = er;
+                o[1] = eg;
+                o[2] = eb;
+                hist[er as usize] += 1;
+                hist[256 + eg as usize] += 1;
+                hist[512 + eb as usize] += 1;
+            }
+            hist
+        })
+        .reduce(
+            || vec![0u32; 768],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
+    Rendered {
+        image: RgbImage::from_raw(img.width, img.height, out).expect("tamanho consistente"),
+        histogram,
+    }
+}
+
+/// Codifica a revelação em JPEG (para exibir na interface).
+pub fn to_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(img.len() / 6);
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    img.write_with_encoder(enc)
+        .map_err(|e| Error::Other(e.to_string()))?;
+    Ok(buf)
+}
+
+/// Grava as prévias de uma foto a partir da revelação e registra no catálogo.
+/// As prévias antigas (do JPEG da câmera ou de versões anteriores) são apagadas.
+pub fn store_edited_previews(
+    cat: &crate::Catalog,
+    photo_id: &str,
+    version: i64,
+    img: &RgbImage,
+) -> Result<()> {
+    let dir = crate::previews::previews_dir(cat.path());
+    let (standard, thumb) = crate::previews::write_edited(&dir, photo_id, version, img)?;
+    for old in cat.set_edited_previews(photo_id, version, &standard, &thumb)? {
+        // Só apaga caminhos relativos simples dentro da pasta de prévias.
+        let rel = Path::new(&old);
+        if rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            let _ = std::fs::remove_file(dir.join(rel));
+        }
+    }
+    Ok(())
+}
+
+/// Refaz as prévias das fotos editadas (ex.: depois de aplicar um preset a várias fotos).
+/// Decodificação e revelação em paralelo; gravação no catálogo em sequência.
+/// Devolve os erros por arquivo.
+pub fn rerender_previews(
+    cat: &crate::Catalog,
+    photo_ids: &[String],
+    threads: usize,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<(String, String)>> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build()
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let mut errors = Vec::new();
+    let mut done = 0;
+    for chunk in photo_ids.chunks(threads.max(1) * 2) {
+        let mut jobs = Vec::new();
+        for id in chunk {
+            match (cat.photo_source(id), cat.current_edit(id)) {
+                (Ok(src), Ok(Some(edit))) if !src.missing => jobs.push((src, edit)),
+                (Ok(src), _) if src.missing => {
+                    errors.push((src.path.display().to_string(), "arquivo ausente".into()))
+                }
+                (Err(e), _) | (_, Err(e)) => errors.push((id.clone(), e.to_string())),
+                _ => {}
+            }
+        }
+        let rendered: Vec<_> = pool.install(|| {
+            jobs.par_iter()
+                .map(|(src, edit)| {
+                    load_working(&src.path, src.format, Some(WORKING_SIDE))
+                        .map(|w| render(&w, &edit.params).image)
+                        .map_err(|e| (src.path.display().to_string(), e.to_string()))
+                })
+                .collect()
+        });
+        for ((src, edit), r) in jobs.iter().zip(rendered) {
+            match r.and_then(|img| {
+                store_edited_previews(cat, &src.id, edit.version, &img)
+                    .map_err(|e| (src.path.display().to_string(), e.to_string()))
+            }) {
+                Ok(()) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        done += chunk.len();
+        on_progress(done, photo_ids.len());
+    }
+    Ok(errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(v: f32, kind: SourceKind) -> WorkingImage {
+        WorkingImage {
+            width: 4,
+            height: 4,
+            data: vec![v; 48],
+            kind,
+        }
+    }
+
+    #[test]
+    fn raster_without_adjustments_is_identity() {
+        for code in [0u8, 1, 10, 50, 118, 200, 254, 255] {
+            let lin = srgb_to_linear(code as f32 / 255.0);
+            let r = render(&flat(lin, SourceKind::Raster), &DevelopParams::default());
+            assert_eq!(r.image.as_raw()[0], code, "código {code}");
+        }
+    }
+
+    #[test]
+    fn exposure_one_stop_doubles_linear() {
+        let p = DevelopParams {
+            exposure: 1.0,
+            ..Default::default()
+        };
+        let r = render(&flat(0.1, SourceKind::Raster), &p);
+        let want = (linear_to_srgb(0.2) * 255.0).round() as u8;
+        assert!(r.image.as_raw()[0].abs_diff(want) <= 1);
+    }
+
+    #[test]
+    fn controls_move_in_the_right_direction() {
+        let base = render(&flat(0.05, SourceKind::Raw), &DevelopParams::default())
+            .image
+            .as_raw()[0];
+        let v = |p: DevelopParams| render(&flat(0.05, SourceKind::Raw), &p).image.as_raw()[0];
+        assert!(
+            v(DevelopParams {
+                shadows: 80.0,
+                ..Default::default()
+            }) > base
+        );
+        assert!(
+            v(DevelopParams {
+                exposure: -1.0,
+                ..Default::default()
+            }) < base
+        );
+        let hi = render(&flat(0.4, SourceKind::Raw), &DevelopParams::default())
+            .image
+            .as_raw()[0];
+        let hi2 = render(
+            &flat(0.4, SourceKind::Raw),
+            &DevelopParams {
+                highlights: -80.0,
+                ..Default::default()
+            },
+        )
+        .image
+        .as_raw()[0];
+        assert!(hi2 < hi);
+    }
+
+    #[test]
+    fn warmer_temperature_raises_red_over_blue() {
+        let p = DevelopParams {
+            temp: 60.0,
+            ..Default::default()
+        };
+        let r = render(&flat(0.2, SourceKind::Raster), &p);
+        let px = &r.image.as_raw()[0..3];
+        assert!(px[0] > px[2]);
+    }
+
+    #[test]
+    fn saturation_minus_100_is_grey() {
+        let img = WorkingImage {
+            width: 1,
+            height: 1,
+            data: vec![0.5, 0.1, 0.05],
+            kind: SourceKind::Raster,
+        };
+        let r = render(
+            &img,
+            &DevelopParams {
+                saturation: -100.0,
+                ..Default::default()
+            },
+        );
+        let px = r.image.as_raw();
+        assert!(px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1);
+    }
+
+    #[test]
+    fn histogram_counts_every_pixel() {
+        let r = render(&flat(0.3, SourceKind::Raw), &DevelopParams::default());
+        assert_eq!(r.histogram[..256].iter().sum::<u32>(), 16);
+        assert_eq!(r.histogram.len(), 768);
+    }
+
+    #[test]
+    fn params_json_roundtrip_and_clamp() {
+        let p = DevelopParams::from_json(r#"{"exposure": 9, "contrast": 20}"#).unwrap();
+        assert_eq!(p.exposure, 5.0);
+        assert_eq!(p.contrast, 20.0);
+        assert!(DevelopParams::from_json(r#"{"version": 99}"#).is_err());
+        assert!(
+            DevelopParams::from_json(&DevelopParams::default().to_json())
+                .unwrap()
+                .is_default()
+        );
+    }
+}

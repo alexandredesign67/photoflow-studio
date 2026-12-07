@@ -7,6 +7,7 @@ import { Welcome } from "./modules/Welcome";
 import { Dashboard } from "./modules/Dashboard";
 import { Library } from "./modules/Library";
 import { Culling } from "./modules/Culling";
+import { Develop } from "./modules/Develop";
 import { HardwareMonitor } from "./modules/Hardware";
 import { History } from "./modules/History";
 import { Settings } from "./modules/Settings";
@@ -19,9 +20,8 @@ const MAIN: Array<{ id: Module; label: string; phase?: string }> = [
   { id: "dashboard", label: "Dashboard" },
   { id: "library", label: "Library" },
   { id: "culling", label: "Culling" },
-  { id: "develop", label: "Develop", phase: "Fase 4" },
+  { id: "develop", label: "Develop" },
   { id: "export", label: "Export", phase: "Fase 5" },
-  { id: "presets", label: "Presets", phase: "Fase 4" },
 ];
 
 export type ImportState = { progress: ImportProgress | null; report: ImportReport | null; error: string | null; running: boolean };
@@ -132,6 +132,7 @@ export default function App() {
       <main className="min-h-0 flex-1">
         {module === "dashboard" && <Dashboard revision={revision} onImport={() => setImportOpen(true)} onGo={setModule} />}
         {module === "library" && <Library revision={revision} previewTick={previewTick} onImport={() => setImportOpen(true)} onChanged={bump} />}
+        {module === "develop" && <Develop revision={revision} previewTick={previewTick} />}
         {module === "culling" && <Culling revision={revision} previewTick={previewTick} />}
         {module === "hardware" && <HardwareMonitor />}
         {module === "history" && <History revision={revision} />}

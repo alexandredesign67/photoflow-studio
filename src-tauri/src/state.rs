@@ -21,6 +21,8 @@ pub struct AppState {
     pub sampler: Mutex<Sampler>,
     pub hardware: HardwareInfo,
     pub previews: Mutex<crate::previews::PreviewCtl>,
+    /// Imagem de trabalho da foto aberta no Develop.
+    pub develop: Mutex<crate::develop::WorkingCache>,
 }
 
 impl AppState {
@@ -34,6 +36,7 @@ impl AppState {
             sampler: Mutex::new(Sampler::new()),
             hardware: pf_core::hardware::detect(),
             previews: Mutex::new(Default::default()),
+            develop: Mutex::new(None),
         }
     }
 

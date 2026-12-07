@@ -1,6 +1,8 @@
 //! Catálogo SQLite: abertura segura, migrações, backup e verificação de integridade.
 
+mod edits;
 mod queries;
+pub use edits::*;
 pub use queries::*;
 
 use crate::{Error, Result, now_rfc3339};

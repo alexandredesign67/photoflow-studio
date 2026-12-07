@@ -176,7 +176,33 @@ Módulo **Culling**: prévia grande, tira de miniaturas e controle só pelo tecl
 
 Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoom e filtros, com contagens corretas. Teste automatizado `culling_marks_persist_and_filter`.
 
-## 9. Fase 1: o que está pronto e testado
+## 9. Fase 4: Develop (revelação não destrutiva) e presets
+
+**Motor** (`crates/pf-core/src/develop.rs`):
+
+1. RAW: LibRaw demosaica e entrega **RGB linear** (primárias sRGB, balanço de branco da câmera, sem curva gama, 65535 = saturação). Para edição, metade da resolução do sensor reduzida a 2048 px no lado maior. JPEG/PNG/TIFF: decodificados e convertidos para linear.
+2. Ajustes em ponto flutuante no espaço linear: temperatura/matiz **relativos** ao balanço da câmera (não é escala Kelvin), exposição (EV), curva tonal em stops a partir do cinza médio (contraste, realces, sombras, brancos, pretos), vibração e saturação.
+3. RAW: compressão suave acima de 85% para os realces não cortarem seco. Codificação sRGB 8 bits + histograma RGB.
+4. Com tudo zerado, JPEG/PNG/TIFF saem idênticos ao original (teste). RAW usa **perfil neutro**: exposição base +1,5 EV e contraste base 1,25, calibrados nas 8 amostras da SL3 para aproximar os percentis 5/50/95 de brilho do JPEG da câmera (erro RMS ~11 níveis de 255; `--example develop_probe`). As cores ficam mais neutras que o estilo de imagem da Canon, que não é reproduzido.
+
+**Edição não destrutiva:** cada gravação é uma linha nova e imutável em `edits` (versão 1, 2, 3…); `photos.current_edit_version` aponta para a atual. Restaurar uma versão antiga cria uma versão nova (o histórico nunca é reescrito). Ajustes iguais aos atuais não criam versão. Os parâmetros são JSON com `version` (formato 1).
+
+**Prévias:** ao gravar, miniatura e prévia padrão são refeitas a partir da revelação, com nome por versão (`…-t-v3.jpg`), e as antigas apagadas. Library, Culling e a tira passam a mostrar a foto editada.
+
+**Interface:** controles com antes/depois (`\`), desfazer (Ctrl+Z, um passo por gesto), copiar/colar ajustes (Ctrl+Shift+C/V), duplo clique zera um controle, histórico de versões, presets (criar a partir da foto atual, aplicar, excluir) e "Sincronizar com a tira" (mesmos ajustes para as fotos do filtro, prévias refeitas em segundo plano). Gravação automática 0,7 s depois do último ajuste e ao trocar de foto.
+
+**Medido** (Xeon 4 núcleos do ambiente de desenvolvimento, build release, CR3 da SL3):
+
+| Etapa | Tempo |
+|---|---|
+| Abrir o RAW para edição (LibRaw meia resolução + redução) | 0,55–0,72 s (a primeira leitura do disco pode chegar a ~2 s) |
+| Revelar 2048×1367 com os ajustes | 20–30 ms |
+| Codificar JPEG para a tela | 50–80 ms |
+| Sincronizar 407 fotos (7 CR3 + 400 JPEG pequenos), app em dev | < 1 min |
+
+Ainda **não** existe: recorte/endireitar, curva de tons livre, HSL, nitidez, redução de ruído, correção de lente e máscaras. Também falta revelação em resolução total, que entra na exportação (Fase 5). O zoom do Culling continua sendo a prévia de 2048 px.
+
+## 10. Fase 1: o que está pronto e testado
 
 - Abrir/criar catálogo (`.pfcat`), lembrar o último, fechar.
 - **Importação** paralela de pasta ou cartão:
@@ -194,18 +220,18 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 - App real aberto em tela virtual e operado: importação de 402 arquivos (400 importados, 1 duplicata, 1 falso rejeitado), busca, seleção, backup e integridade.
 - Benchmark sintético (JPEGs de ~65 KB já em cache): 402 arquivos em 0,17 s. **Não representa um cartão real**: o tempo real será dominado pela leitura do cartão e do tamanho dos CR3 (~25–30 MB). Medir no hardware de referência com `import_bench`.
 
-## 10. Roadmap
+## 11. Roadmap
 
 | Fase | Entrega |
 |---|---|
 | 1 | Fundação (este documento) ✅ |
 | 2 | Validação LibRaw com CR3 da SL3 → decodificação, miniaturas e cache de previews ✅ (falta validar com ISO alto do fotógrafo) |
 | 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos ✅ |
-| 4 | Develop: motor não destrutivo, presets |
+| 4 | Develop: motor não destrutivo, presets ✅ (primeira etapa: tom e cor; recorte, HSL, nitidez e ruído pendentes) |
 | 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica |
 | 6 | Aceleração por hardware (wgpu), Hardware Monitor completo (GPU), Benchmarks |
 
-## 11. Riscos
+## 12. Riscos
 
 | Risco | Mitigação |
 |---|---|
