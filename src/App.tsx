@@ -6,6 +6,7 @@ import { Logo, cx } from "./components/ui";
 import { Welcome } from "./modules/Welcome";
 import { Dashboard } from "./modules/Dashboard";
 import { Library } from "./modules/Library";
+import { Culling } from "./modules/Culling";
 import { HardwareMonitor } from "./modules/Hardware";
 import { History } from "./modules/History";
 import { Settings } from "./modules/Settings";
@@ -17,7 +18,7 @@ export type Module = "dashboard" | "library" | "culling" | "develop" | "export" 
 const MAIN: Array<{ id: Module; label: string; phase?: string }> = [
   { id: "dashboard", label: "Dashboard" },
   { id: "library", label: "Library" },
-  { id: "culling", label: "Culling", phase: "Fase 3" },
+  { id: "culling", label: "Culling" },
   { id: "develop", label: "Develop", phase: "Fase 4" },
   { id: "export", label: "Export", phase: "Fase 5" },
   { id: "presets", label: "Presets", phase: "Fase 4" },
@@ -131,6 +132,7 @@ export default function App() {
       <main className="min-h-0 flex-1">
         {module === "dashboard" && <Dashboard revision={revision} onImport={() => setImportOpen(true)} onGo={setModule} />}
         {module === "library" && <Library revision={revision} previewTick={previewTick} onImport={() => setImportOpen(true)} onChanged={bump} />}
+        {module === "culling" && <Culling revision={revision} previewTick={previewTick} />}
         {module === "hardware" && <HardwareMonitor />}
         {module === "history" && <History revision={revision} />}
         {module === "settings" && <Settings status={status} onCatalogChanged={() => { refreshStatus(); bump(); }} />}

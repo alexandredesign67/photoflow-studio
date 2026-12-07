@@ -86,6 +86,15 @@ pub struct CatalogStats {
     pub rejected: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CullCounts {
+    pub total: i64,
+    pub picked: i64,
+    pub rejected: i64,
+    pub unflagged: i64,
+    pub rated: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportSessionRow {
     pub id: String,
@@ -109,6 +118,8 @@ pub struct PhotoQuery {
     pub search: Option<String>,
     pub min_rating: Option<i64>,
     pub flag: Option<i64>,
+    /// Somente fotos sem estrelas.
+    pub unrated: Option<bool>,
     pub only_duplicates: Option<bool>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
@@ -343,6 +354,9 @@ impl Catalog {
             where_.push("p.flag = ?".into());
             args.push(f.into());
         }
+        if q.unrated == Some(true) {
+            where_.push("p.rating = 0".into());
+        }
         if q.only_duplicates == Some(true) {
             where_.push("p.content_hash IN (SELECT content_hash FROM photos GROUP BY content_hash HAVING count(*) > 1)".into());
         }
@@ -405,6 +419,81 @@ impl Catalog {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(PhotoPage { total, items })
+    }
+
+    /// Grava a nota (0–5) de várias fotos numa transação. Devolve quantas mudaram.
+    pub fn set_rating(&self, photo_ids: &[String], rating: i64) -> Result<usize> {
+        if !(0..=5).contains(&rating) {
+            return Err(crate::error::Error::Other(format!(
+                "nota inválida: {rating}"
+            )));
+        }
+        self.update_many(photo_ids, "rating", rating)
+    }
+
+    /// Grava a marcação (-1 rejeitada, 0 sem marca, 1 selecionada) de várias fotos.
+    pub fn set_flag(&self, photo_ids: &[String], flag: i64) -> Result<usize> {
+        if !(-1..=1).contains(&flag) {
+            return Err(crate::error::Error::Other(format!(
+                "marcação inválida: {flag}"
+            )));
+        }
+        self.update_many(photo_ids, "flag", flag)
+    }
+
+    fn update_many(&self, photo_ids: &[String], column: &'static str, value: i64) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare(&format!(
+                "UPDATE photos SET {column} = ?1 WHERE id = ?2 AND {column} <> ?1"
+            ))?;
+            for id in photo_ids {
+                changed += stmt.execute(rusqlite::params![value, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Placar da triagem dentro de um recorte (pasta/evento/busca), ignorando filtros de nota/marcação.
+    pub fn cull_counts(&self, q: &PhotoQuery) -> Result<CullCounts> {
+        let scope = PhotoQuery {
+            folder_id: q.folder_id.clone(),
+            event_id: q.event_id.clone(),
+            search: q.search.clone(),
+            only_duplicates: q.only_duplicates,
+            ..Default::default()
+        };
+        let count = |extra: PhotoQuery| -> Result<i64> {
+            Ok(self
+                .list_photos(&PhotoQuery {
+                    limit: Some(1),
+                    ..extra
+                })?
+                .total)
+        };
+        let mut c = CullCounts {
+            picked: count(PhotoQuery {
+                flag: Some(1),
+                ..scope.clone()
+            })?,
+            rejected: count(PhotoQuery {
+                flag: Some(-1),
+                ..scope.clone()
+            })?,
+            unflagged: count(PhotoQuery {
+                flag: Some(0),
+                ..scope.clone()
+            })?,
+            rated: count(PhotoQuery {
+                min_rating: Some(1),
+                ..scope.clone()
+            })?,
+            ..Default::default()
+        };
+        c.total = c.picked + c.rejected + c.unflagged;
+        Ok(c)
     }
 
     pub fn stats(&self) -> Result<CatalogStats> {

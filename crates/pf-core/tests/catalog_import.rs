@@ -296,3 +296,64 @@ fn cancelled_import_is_recorded_as_interrupted() {
     assert_eq!(rep.status, "interrupted");
     assert_eq!(rep.imported, 0);
 }
+
+#[test]
+fn culling_marks_persist_and_filter() {
+    let fx = fixture();
+    let cat = Catalog::open(&fx.root.join("cull.pfcat")).unwrap();
+    let opts = ImportOptions {
+        source: fx.card.clone(),
+        mode: ImportMode::Reference,
+        event_id: None,
+        recursive: true,
+        skip_duplicates: true,
+    };
+    run_import(&cat, &opts, 2, no_cancel(), |_| {}).unwrap();
+    let all = cat.list_photos(&PhotoQuery::default()).unwrap();
+    assert_eq!(all.total, 4);
+    let ids: Vec<String> = all.items.iter().map(|p| p.id.clone()).collect();
+
+    assert_eq!(cat.set_flag(&ids[0..2], 1).unwrap(), 2);
+    assert_eq!(
+        cat.set_flag(&ids[0..1], 1).unwrap(),
+        0,
+        "sem mudança não conta"
+    );
+    assert_eq!(cat.set_flag(&ids[2..3], -1).unwrap(), 1);
+    assert_eq!(cat.set_rating(&ids[0..1], 5).unwrap(), 1);
+    assert!(cat.set_rating(&ids[0..1], 6).is_err());
+    assert!(cat.set_flag(&ids[0..1], 2).is_err());
+
+    let c = cat.cull_counts(&PhotoQuery::default()).unwrap();
+    assert_eq!(
+        (c.total, c.picked, c.rejected, c.unflagged, c.rated),
+        (4, 2, 1, 1, 1)
+    );
+
+    let picked = cat
+        .list_photos(&PhotoQuery {
+            flag: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(picked.total, 2);
+    let unrated = cat
+        .list_photos(&PhotoQuery {
+            unrated: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unrated.total, 3);
+
+    // sobrevive a reabrir o catálogo
+    drop(cat);
+    let cat = Catalog::open(&fx.root.join("cull.pfcat")).unwrap();
+    let five = cat
+        .list_photos(&PhotoQuery {
+            min_rating: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(five.items[0].id, ids[0]);
+    assert_eq!(five.items[0].flag, 1);
+}

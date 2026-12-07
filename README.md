@@ -3,7 +3,7 @@
 App desktop local para fluxo de fotografia esportiva: importação, organização, culling, revelação RAW não destrutiva e exportação em alto volume.
 Windows 10/11 e macOS (Apple Silicon e Intel). Tudo roda no computador: nenhuma foto vai para a nuvem e não há dependência da Adobe.
 
-**Estado:** Fase 1 (Fundação) pronta. Fase 2 em andamento: LibRaw validado com CR3 reais da SL3 (RAW e C-RAW), miniaturas e cache de prévias na Library. Falta validar com CR3 do fotógrafo em ISO alto.
+**Estado:** Fase 1 (Fundação) pronta. Fase 2 em andamento: LibRaw validado com CR3 reais da SL3 (RAW e C-RAW), miniaturas e cache de prévias na Library. Falta validar com CR3 do fotógrafo em ISO alto. Fase 3 (Culling) pronta: triagem pelo teclado com estrelas, selecionar/rejeitar, comparar e filtros.
 Veja a arquitetura, a avaliação de bibliotecas e o roadmap em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md).
 
 ## Desenvolvimento

@@ -1,7 +1,7 @@
 use crate::state::{AppState, backups_dir_for};
 use pf_core::Catalog;
 use pf_core::catalog::{
-    CatalogStats, EventRow, FolderRow, ImportSessionRow, PhotoPage, PhotoQuery,
+    CatalogStats, CullCounts, EventRow, FolderRow, ImportSessionRow, PhotoPage, PhotoQuery,
 };
 use pf_core::hardware::{HardwareInfo, LiveUsage};
 use pf_core::import::{ImportOptions, ImportReport};
@@ -138,6 +138,21 @@ pub fn assign_event(
     event_id: Option<String>,
 ) -> CmdResult<usize> {
     with_catalog(&state, |c| c.assign_event(&photo_ids, event_id.as_deref()))
+}
+
+#[tauri::command]
+pub fn set_rating(state: State<AppState>, photo_ids: Vec<String>, rating: i64) -> CmdResult<usize> {
+    with_catalog(&state, |c| c.set_rating(&photo_ids, rating))
+}
+
+#[tauri::command]
+pub fn set_flag(state: State<AppState>, photo_ids: Vec<String>, flag: i64) -> CmdResult<usize> {
+    with_catalog(&state, |c| c.set_flag(&photo_ids, flag))
+}
+
+#[tauri::command]
+pub fn cull_counts(state: State<AppState>, query: PhotoQuery) -> CmdResult<CullCounts> {
+    with_catalog(&state, |c| c.cull_counts(&query))
 }
 
 #[tauri::command]

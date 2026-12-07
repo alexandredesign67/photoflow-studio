@@ -153,7 +153,30 @@ Medições no ambiente de desenvolvimento (Xeon 4 núcleos, build release, arqui
 
 Ferramentas: `cargo run --release -p pf-core --example preview_bench <catálogo>` e `--example raw_validate <pasta>`.
 
-## 8. Fase 1: o que está pronto e testado
+## 8. Fase 3: Culling (triagem)
+
+Módulo **Culling**: prévia grande, tira de miniaturas e controle só pelo teclado.
+
+| Tecla | Ação |
+|---|---|
+| ← → (ou ↑ ↓), Home, End | navegar |
+| P / X / U | selecionar / rejeitar / limpar marcação |
+| 0–5 | estrelas (0 tira a nota) |
+| C | comparar: fixa a foto atual à esquerda e navega à direita |
+| Z ou espaço | ver a prévia em tamanho real (é a prévia da câmera, não o RAW revelado) |
+| A | liga/desliga “avançar automaticamente” depois de marcar |
+| Ctrl+Z | desfazer (até 100 passos na sessão) |
+
+- Escopo: catálogo inteiro, um evento ou uma pasta. Filtros: Todas, Sem marcação, Selecionadas, Rejeitadas, Sem estrelas, ★ N+; contagens ao vivo.
+- Gravação imediata no catálogo (`set_rating`/`set_flag`, em transação; só altera linhas que mudaram). O arquivo original nunca é tocado.
+- Ao filtrar por “Sem marcação”, a foto marcada continua na tira até trocar o filtro, para a triagem não pular fotos.
+- As duas prévias seguintes e a anterior são pré-carregadas.
+- Library mostra estrelas e marcação nas miniaturas.
+- Ainda não grava XMP/estrelas no arquivo (fica no catálogo); exportar notas para o Lightroom entra na Fase 5.
+
+Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoom e filtros, com contagens corretas. Teste automatizado `culling_marks_persist_and_filter`.
+
+## 9. Fase 1: o que está pronto e testado
 
 - Abrir/criar catálogo (`.pfcat`), lembrar o último, fechar.
 - **Importação** paralela de pasta ou cartão:
@@ -171,18 +194,18 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 - App real aberto em tela virtual e operado: importação de 402 arquivos (400 importados, 1 duplicata, 1 falso rejeitado), busca, seleção, backup e integridade.
 - Benchmark sintético (JPEGs de ~65 KB já em cache): 402 arquivos em 0,17 s. **Não representa um cartão real**: o tempo real será dominado pela leitura do cartão e do tamanho dos CR3 (~25–30 MB). Medir no hardware de referência com `import_bench`.
 
-## 9. Roadmap
+## 10. Roadmap
 
 | Fase | Entrega |
 |---|---|
 | 1 | Fundação (este documento) ✅ |
 | 2 | Validação LibRaw com CR3 da SL3 → decodificação, miniaturas e cache de previews ✅ (falta validar com ISO alto do fotógrafo) |
-| 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos |
+| 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos ✅ |
 | 4 | Develop: motor não destrutivo, presets |
 | 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica |
 | 6 | Aceleração por hardware (wgpu), Hardware Monitor completo (GPU), Benchmarks |
 
-## 10. Riscos
+## 11. Riscos
 
 | Risco | Mitigação |
 |---|---|

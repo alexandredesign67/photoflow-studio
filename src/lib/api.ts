@@ -57,10 +57,16 @@ export type PhotoQuery = {
   eventId?: string;
   search?: string;
   onlyDuplicates?: boolean;
+  /** -1 rejeitadas, 0 sem marca, 1 selecionadas */
+  flag?: -1 | 0 | 1;
+  minRating?: number;
+  unrated?: boolean;
   sort?: "capture" | "name" | "imported" | "size";
   offset?: number;
   limit?: number;
 };
+
+export type CullCounts = { total: number; picked: number; rejected: number; unflagged: number; rated: number };
 
 export type ImportSession = {
   id: string;
@@ -123,6 +129,9 @@ export const api = {
   events: () => invoke<EventRow[]>("list_events"),
   createEvent: (name: string, eventDate: string | null, location: string) => invoke<string>("create_event", { name, eventDate, location }),
   assignEvent: (photoIds: string[], eventId: string | null) => invoke<number>("assign_event", { photoIds, eventId }),
+  setRating: (photoIds: string[], rating: number) => invoke<number>("set_rating", { photoIds, rating }),
+  setFlag: (photoIds: string[], flag: -1 | 0 | 1) => invoke<number>("set_flag", { photoIds, flag }),
+  cullCounts: (query: PhotoQuery) => invoke<CullCounts>("cull_counts", { query }),
   photos: (query: PhotoQuery) => invoke<{ total: number; items: PhotoRow[] }>("list_photos", { query }),
   importSessions: () => invoke<ImportSession[]>("list_import_sessions"),
   startImport: (options: ImportOptions) => invoke<void>("start_import", { options }),

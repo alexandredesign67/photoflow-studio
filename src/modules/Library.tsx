@@ -3,6 +3,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { AlertTriangle, CalendarPlus, Copy, Download, Folder, FolderSearch, Images, LayoutGrid, List, Search, X } from "lucide-react";
 import { api, errMsg, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow } from "../lib/api";
+import { Badges } from "./Culling";
 import { Button, PanelTitle, cx, inputCls, inputSmCls } from "../components/ui";
 import { basename, fmtBytes, fmtCapture, fmtInt } from "../lib/format";
 
@@ -345,7 +346,8 @@ export function Library({ revision, previewTick, onImport, onChanged }: { revisi
                     )}
                     title={p.abs_path}
                   >
-                    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-sm bg-black/30">
+                    <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-sm bg-black/30">
+                      <Badges photo={p} />
                       {thumb ? (
                         <img src={thumb} alt="" loading="lazy" decoding="async" draggable={false} className={cx("max-h-full max-w-full object-contain", p.missing && "opacity-40")} />
                       ) : (
