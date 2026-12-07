@@ -54,6 +54,7 @@ photoflow-studio/
 │   ├── components/ui.tsx      primitivos visuais
 │   └── lib/                   api.ts (invoke tipado), format.ts
 └── docs/                    ARQUITETURA.md, licencas/ (LibRaw CDDL-1.0)
+└── vendor/libraw_rs_vendor/   LibRaw 0.21.1 sem alterações; só o build.rs ajustado para MSVC
 ```
 
 ## 3. Escolhas de tecnologia

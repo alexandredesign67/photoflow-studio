@@ -2362,8 +2362,6 @@ dependencies = [
 [[package]]
 name = "libraw_rs_vendor"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e8cce6adc7717b639654446091ede2b20aad58ce0cde8042ddf10f57303850"
 dependencies = [
  "bindgen",
  "cc",

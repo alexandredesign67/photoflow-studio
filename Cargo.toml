@@ -22,3 +22,7 @@ strip = true
 # Processamento de imagem é lento sem otimização mesmo em debug.
 [profile.dev.package."*"]
 opt-level = 2
+
+# LibRaw com build.rs corrigido para MSVC (ver vendor/libraw_rs_vendor/PHOTOFLOW.md)
+[patch.crates-io]
+libraw_rs_vendor = { path = "vendor/libraw_rs_vendor" }
