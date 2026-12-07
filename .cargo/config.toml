@@ -1,0 +1,5 @@
+# LibRaw é compilado estaticamente (crate libraw_rs_vendor). No Windows os headers
+# marcam a API como dllimport, a menos que LIBRAW_NODLL esteja definido.
+[env]
+CXXFLAGS_x86_64_pc_windows_msvc = "/DLIBRAW_NODLL"
+CXXFLAGS_aarch64_pc_windows_msvc = "/DLIBRAW_NODLL"

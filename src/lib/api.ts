@@ -45,7 +45,12 @@ export type PhotoRow = {
   event_id: string | null;
   missing: boolean;
   content_hash: string;
+  thumb_path: string | null;
+  preview_path: string | null;
 };
+
+export type PreviewProgress = { total: number; done: number; errors: number };
+export type PreviewReport = { generated: number; errors: [string, string][]; durationMs: number; cancelled: boolean };
 
 export type PhotoQuery = {
   folderId?: string;
@@ -127,6 +132,7 @@ export const api = {
   backup: () => invoke<string>("backup_catalog"),
   hardware: () => invoke<HardwareInfo>("hardware_info"),
   usage: () => invoke<LiveUsage | null>("hardware_usage"),
+  rawEngine: () => invoke<{ libraw: string }>("raw_engine_info"),
 };
 
 export function errMsg(e: unknown): string {

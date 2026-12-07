@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errMsg, type AppStatus } from "../lib/api";
@@ -10,6 +10,10 @@ type Msg = { kind: "ok" | "bad" | "info"; text: string; path?: string };
 export function Settings({ status, onCatalogChanged }: { status: AppStatus; onCatalogChanged: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<Msg | null>(null);
+  const [libraw, setLibraw] = useState<string | null>(null);
+  useEffect(() => {
+    api.rawEngine().then((r) => setLibraw(r.libraw)).catch(() => {});
+  }, []);
 
   async function run(key: string, fn: () => Promise<Msg | void>) {
     setBusy(key);
@@ -143,7 +147,10 @@ export function Settings({ status, onCatalogChanged }: { status: AppStatus; onCa
           </p>
         </Section>
 
-        <p className="text-[11px] text-ink-3">PhotoFlow Studio v{status.version}</p>
+        <p className="text-[11px] text-ink-3">
+          PhotoFlow Studio v{status.version}
+          {libraw ? ` · LibRaw ${libraw} (CDDL-1.0)` : ""}
+        </p>
       </div>
     </div>
   );

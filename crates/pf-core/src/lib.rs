@@ -10,6 +10,8 @@ pub mod hardware;
 pub mod import;
 pub mod metadata;
 pub mod paths;
+pub mod previews;
+pub mod raw;
 
 pub use catalog::Catalog;
 pub use error::{Error, Result};

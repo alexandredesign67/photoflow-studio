@@ -2,6 +2,7 @@
 //! Nenhuma regra de negócio aqui; apenas estado, threads e eventos.
 
 mod commands;
+mod previews;
 mod state;
 
 use state::AppState;
@@ -19,6 +20,7 @@ pub fn run() {
             let state = AppState::new(config_dir, data_dir, pictures);
             state.restore_last_catalog();
             app.manage(state);
+            previews::request_previews(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -41,6 +43,7 @@ pub fn run() {
             commands::hardware_usage,
             commands::get_setting,
             commands::set_setting,
+            commands::raw_engine_info,
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o PhotoFlow Studio");

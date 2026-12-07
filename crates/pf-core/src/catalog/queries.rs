@@ -46,6 +46,31 @@ pub struct PhotoRow {
     pub event_id: Option<String>,
     pub missing: bool,
     pub content_hash: String,
+    /// Caminhos absolutos das prévias (None enquanto não forem geradas).
+    pub thumb_path: Option<String>,
+    pub preview_path: Option<String>,
+}
+
+/// Foto que precisa de prévia.
+#[derive(Debug, Clone)]
+pub struct PreviewJob {
+    pub id: String,
+    pub abs_path: String,
+    pub format: String,
+    pub content_hash: String,
+    /// Orientação EXIF (1–8), se conhecida.
+    pub orientation: Option<i64>,
+}
+
+/// Prévias geradas para uma foto: (caminho relativo, largura, altura).
+#[derive(Debug, Clone)]
+pub struct PreviewResult {
+    pub photo_id: String,
+    pub content_hash: String,
+    pub standard: (String, u32, u32),
+    pub thumb: (String, u32, u32),
+    /// Dimensões reais do sensor, informadas pelo LibRaw (só RAW).
+    pub raw_dims: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -338,10 +363,15 @@ impl Catalog {
         let sql = format!(
             "SELECT p.id, p.folder_id, f.path, p.rel_path, p.file_name, p.format, p.is_raw, p.size_bytes, p.capture_time,
                     p.camera_model, p.lens, p.iso, p.exposure_time, p.f_number, p.focal_length, p.width, p.height,
-                    p.rating, p.flag, p.event_id, p.missing, p.content_hash
+                    p.rating, p.flag, p.event_id, p.missing, p.content_hash,
+                    (SELECT v.cache_path FROM previews v WHERE v.photo_id = p.id AND v.size = 'thumb' AND v.content_hash = p.content_hash),
+                    (SELECT v.cache_path FROM previews v WHERE v.photo_id = p.id AND v.size = 'standard' AND v.content_hash = p.content_hash)
              FROM photos p JOIN folders f ON f.id = p.folder_id
              WHERE {where_sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}"
         );
+        let previews = crate::previews::previews_dir(self.path());
+        let abs =
+            |rel: Option<String>| rel.map(|r| previews.join(r).to_string_lossy().into_owned());
         let mut stmt = self.conn.prepare(&sql)?;
         let items = stmt
             .query_map(params_from_iter(args.iter()), |r| {
@@ -369,6 +399,8 @@ impl Catalog {
                     event_id: r.get(19)?,
                     missing: r.get::<_, i64>(20)? == 1,
                     content_hash: r.get(21)?,
+                    thumb_path: abs(r.get(22)?),
+                    preview_path: abs(r.get(23)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -439,6 +471,60 @@ impl Catalog {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(self.folder_path(&folder_id)?.join(rel))
+    }
+
+    // ---------------------------------------------------------------- prévias
+    /// Fotos sem prévia atual (ou cujo conteúdo mudou), mais recentes primeiro.
+    pub fn photos_needing_previews(&self) -> Result<Vec<PreviewJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, f.path, p.rel_path, p.format, p.content_hash, p.orientation
+             FROM photos p JOIN folders f ON f.id = p.folder_id
+             WHERE p.missing = 0 AND NOT EXISTS (
+               SELECT 1 FROM previews v WHERE v.photo_id = p.id AND v.size = 'thumb' AND v.content_hash = p.content_hash)
+             ORDER BY p.imported_at DESC, coalesce(p.capture_time, p.file_modified_at)",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let folder: String = r.get(1)?;
+                let rel: String = r.get(2)?;
+                Ok(PreviewJob {
+                    id: r.get(0)?,
+                    abs_path: Path::new(&folder).join(rel).to_string_lossy().into_owned(),
+                    format: r.get(3)?,
+                    content_hash: r.get(4)?,
+                    orientation: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Registra prévias geradas (e as dimensões reais de RAW) numa transação.
+    pub fn save_previews(&self, items: &[PreviewResult]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = crate::now_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut up = tx.prepare(
+                "INSERT INTO previews (photo_id, size, content_hash, edit_version, cache_path, width, height, created_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (photo_id, size) DO UPDATE SET content_hash = excluded.content_hash,
+                   cache_path = excluded.cache_path, width = excluded.width, height = excluded.height, created_at = excluded.created_at",
+            )?;
+            let mut dims = tx.prepare("UPDATE photos SET width = ?2, height = ?3 WHERE id = ?1")?;
+            for it in items {
+                for (size, (path, w, h)) in [("standard", &it.standard), ("thumb", &it.thumb)] {
+                    up.execute(params![it.photo_id, size, it.content_hash, path, w, h, now])?;
+                }
+                if let Some((w, h)) = it.raw_dims {
+                    dims.execute(params![it.photo_id, w, h])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- importações

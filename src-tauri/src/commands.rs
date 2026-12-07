@@ -65,7 +65,7 @@ pub fn app_status(state: State<AppState>) -> AppStatus {
 
 /// Abre um catálogo existente ou cria um novo no caminho escolhido.
 #[tauri::command]
-pub fn open_catalog(state: State<AppState>, path: String) -> CmdResult<String> {
+pub fn open_catalog(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<String> {
     if state.import_cancel.lock().unwrap().is_some() {
         return Err(CmdError::Msg(
             "Aguarde a importação em andamento terminar".into(),
@@ -80,22 +80,25 @@ pub fn open_catalog(state: State<AppState>, path: String) -> CmdResult<String> {
     }
     let cat = Catalog::open(&p)?;
     let shown = cat.path().display().to_string();
+    crate::previews::cancel_previews(&app);
     *state.catalog.lock().unwrap() = Some(cat);
     let mut prefs = state.load_prefs();
     prefs.last_catalog = Some(p);
     state
         .save_prefs(&prefs)
         .map_err(|e| CmdError::Msg(format!("não foi possível salvar preferências: {e}")))?;
+    crate::previews::request_previews(&app);
     Ok(shown)
 }
 
 #[tauri::command]
-pub fn close_catalog(state: State<AppState>) -> CmdResult<()> {
+pub fn close_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     if state.import_cancel.lock().unwrap().is_some() {
         return Err(CmdError::Msg(
             "Aguarde a importação em andamento terminar".into(),
         ));
     }
+    crate::previews::cancel_previews(&app);
     *state.catalog.lock().unwrap() = None;
     Ok(())
 }
@@ -193,6 +196,7 @@ pub fn start_import(
             match result {
                 Ok(report) => {
                     let _ = app.emit("import://done", report);
+                    crate::previews::request_previews(&app);
                 }
                 Err(msg) => {
                     let _ = app.emit("import://failed", msg);
@@ -260,4 +264,17 @@ pub fn set_setting(state: State<AppState>, key: String, value: serde_json::Value
         return Err(CmdError::Msg("chave inválida".into()));
     }
     with_catalog(&state, |c| c.set_setting(&key, &value))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawEngineInfo {
+    libraw: String,
+}
+
+#[tauri::command]
+pub fn raw_engine_info() -> RawEngineInfo {
+    RawEngineInfo {
+        libraw: pf_core::raw::libraw_version(),
+    }
 }

@@ -20,6 +20,7 @@ pub struct AppState {
     pub import_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub sampler: Mutex<Sampler>,
     pub hardware: HardwareInfo,
+    pub previews: Mutex<crate::previews::PreviewCtl>,
 }
 
 impl AppState {
@@ -32,6 +33,7 @@ impl AppState {
             import_cancel: Mutex::new(None),
             sampler: Mutex::new(Sampler::new()),
             hardware: pf_core::hardware::detect(),
+            previews: Mutex::new(Default::default()),
         }
     }
 
@@ -57,9 +59,10 @@ impl AppState {
     pub fn restore_last_catalog(&self) {
         if let Some(p) = self.load_prefs().last_catalog
             && p.is_file()
-                && let Ok(cat) = Catalog::open(&p) {
-                    *self.catalog.lock().unwrap() = Some(cat);
-                }
+            && let Ok(cat) = Catalog::open(&p)
+        {
+            *self.catalog.lock().unwrap() = Some(cat);
+        }
     }
 
     pub fn default_catalog_path(&self) -> PathBuf {

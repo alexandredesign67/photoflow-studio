@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Activity, Clock3, Settings as SettingsIcon } from "lucide-react";
-import { api, errMsg, type AppStatus, type ImportProgress, type ImportReport } from "./lib/api";
+import { api, errMsg, type AppStatus, type ImportProgress, type ImportReport, type PreviewProgress } from "./lib/api";
 import { Logo, cx } from "./components/ui";
 import { Welcome } from "./modules/Welcome";
 import { Dashboard } from "./modules/Dashboard";
@@ -32,6 +32,8 @@ export default function App() {
   const [imp, setImp] = useState<ImportState>({ progress: null, report: null, error: null, running: false });
   const [revision, setRevision] = useState(0); // incrementa quando o catálogo muda
   const [bootError, setBootError] = useState<string | null>(null);
+  const [previews, setPreviews] = useState<PreviewProgress | null>(null);
+  const [previewTick, setPreviewTick] = useState(0); // novas prévias prontas (sem recarregar a seleção)
 
   const refreshStatus = useCallback(() => {
     api.appStatus().then(setStatus).catch((e) => setBootError(errMsg(e)));
@@ -47,6 +49,15 @@ export default function App() {
         setRevision((r) => r + 1);
       }),
       listen<string>("import://failed", (e) => setImp((s) => ({ ...s, error: e.payload, running: false }))),
+      listen<PreviewProgress>("previews://progress", (e) => {
+        setPreviews(e.payload.done < e.payload.total ? e.payload : null);
+        setPreviewTick((t) => t + 1);
+      }),
+      listen("previews://done", () => {
+        setPreviews(null);
+        setPreviewTick((t) => t + 1);
+      }),
+      listen("previews://failed", () => setPreviews(null)),
     ];
     return () => subs.forEach((p) => p.then((un) => un()));
   }, []);
@@ -87,6 +98,12 @@ export default function App() {
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-1">
+          {previews && previews.total > 0 ? (
+            <span className="mr-2 flex items-center gap-2 rounded-md bg-panel-3 px-2.5 py-1 text-[11.5px] text-ink-2" title="Prévias geradas a partir do JPEG que a câmera grava em cada arquivo">
+              <span className="size-1.5 animate-pulse rounded-full bg-ok" />
+              Prévias {fmtInt(previews.done)}/{fmtInt(previews.total)}
+            </span>
+          ) : null}
           {imp.running && imp.progress ? (
             <button onClick={() => setImportOpen(true)} className="mr-2 flex items-center gap-2 rounded-md bg-panel-3 px-2.5 py-1 text-[11.5px] text-ink-2">
               <span className="size-1.5 animate-pulse rounded-full bg-accent" />
@@ -113,7 +130,7 @@ export default function App() {
 
       <main className="min-h-0 flex-1">
         {module === "dashboard" && <Dashboard revision={revision} onImport={() => setImportOpen(true)} onGo={setModule} />}
-        {module === "library" && <Library revision={revision} onImport={() => setImportOpen(true)} onChanged={bump} />}
+        {module === "library" && <Library revision={revision} previewTick={previewTick} onImport={() => setImportOpen(true)} onChanged={bump} />}
         {module === "hardware" && <HardwareMonitor />}
         {module === "history" && <History revision={revision} />}
         {module === "settings" && <Settings status={status} onCatalogChanged={() => { refreshStatus(); bump(); }} />}

@@ -30,6 +30,18 @@ impl Format {
         }
     }
 
+    pub fn from_db(s: &str) -> Option<Format> {
+        Some(match s {
+            "jpeg" => Format::Jpeg,
+            "png" => Format::Png,
+            "tiff" => Format::Tiff,
+            "cr3" => Format::Cr3,
+            "cr2" => Format::Cr2,
+            "raw" => Format::RawTiff,
+            _ => return None,
+        })
+    }
+
     pub fn is_raw(self) -> bool {
         matches!(self, Format::Cr3 | Format::Cr2 | Format::RawTiff)
     }

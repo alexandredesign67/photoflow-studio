@@ -24,8 +24,8 @@ Regras globais (valem para todos os módulos):
 │ comandos · estado (catálogo aberto, preferências) · threads de tarefa · diálogos nativos            │
 └───────────────────────────────────────────────▲─────────────────────────────────────────────────────┘
 ┌───────────────────────────────── crates/pf-core (motor, sem UI) ───────────────────────────────────┐
-│ catalog (SQLite) · import · formats · metadata · paths (E/S segura) · hardware                       │
-│ Planejado: raw (LibRaw) · pipeline (Rayon + wgpu) · color (Little CMS) · encode (libjpeg-turbo) · export │
+│ catalog (SQLite) · import · formats · metadata · paths (E/S segura) · hardware · raw (LibRaw) · previews │
+│ Planejado: pipeline (Rayon + wgpu) · color (Little CMS) · encode (libjpeg-turbo) · export              │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
  * desabilitado até a fase correspondente
 ```
@@ -41,17 +41,19 @@ photoflow-studio/
 │   ├── src/catalog/           schema_v1.sql, migrações, consultas, backup
 │   ├── src/import.rs          importação paralela (referência ou cópia verificada)
 │   ├── src/formats.rs         identificação por conteúdo (magic bytes), não por extensão
-│   ├── src/metadata.rs        EXIF + dimensões
+│   ├── src/metadata.rs        EXIF + dimensões (CR3: caixas CMT1/CMT2 e prévia PRVW)
+│   ├── src/raw.rs             LibRaw: abrir da memória, metadados, JPEG embutido, revelação
+│   ├── src/previews.rs        cache de prévias (2048 px e 360 px), geração em segundo plano
 │   ├── src/paths.rs           caminhos canônicos, nomes seguros, cópia atômica verificada
 │   ├── src/hardware.rs        detecção de CPU/RAM/discos, threads adaptativas, uso ao vivo
-│   ├── tests/                 testes de integração com JPEGs reais gerados
-│   └── examples/import_bench.rs  benchmark de importação
-├── src-tauri/                 app desktop (comandos, estado, capacidades, configuração)
+│   ├── tests/                 integração: JPEGs gerados + CR3 reais (PF_RAW_SAMPLES)
+│   └── examples/              import_bench, preview_bench, raw_validate, meta_probe
+├── src-tauri/                 app desktop (comandos, estado, fila de prévias, capacidades)
 ├── src/                       interface React
 │   ├── modules/               Welcome, Dashboard, Library, ImportDialog, Hardware, History, Settings
 │   ├── components/ui.tsx      primitivos visuais
 │   └── lib/                   api.ts (invoke tipado), format.ts
-└── docs/ARQUITETURA.md
+└── docs/                    ARQUITETURA.md, licencas/ (LibRaw CDDL-1.0)
 ```
 
 ## 3. Escolhas de tecnologia
@@ -64,14 +66,14 @@ photoflow-studio/
 | Paralelismo | **Rayon** (pool próprio, tamanho adaptativo) | Paralelismo de dados por arquivo/tile; o pool é separado para não disputar com a UI. |
 | Catálogo | **SQLite** via rusqlite (embutido), WAL | Um arquivo, transacional, resistente a queda de energia, backup online. |
 | Hash | **BLAKE3** | Muito rápido em CPU moderna; identifica duplicatas e verifica cópias. |
-| EXIF | kamadak-exif | Rust puro, só leitura. CR3 fica com o LibRaw (abaixo). |
+| EXIF | kamadak-exif | Rust puro, só leitura. No CR3, o EXIF é lido direto das caixas `CMT1`/`CMT2` do contêiner (sem abrir o RAW inteiro). |
 | GPU (Fase 6) | **wgpu** (Vulkan / Metal / DX12) | Uma base de código para RX 6600 (Vulkan/DX12) e Apple Silicon (Metal), com fallback em CPU. |
 
 ## 4. Avaliação das bibliotecas RAW e de imagem (licenças)
 
 | Biblioteca | Função | Licença | Decisão |
 |---|---|---|---|
-| **LibRaw** | Decodificação RAW (inclui **CR3**), metadados, miniatura embutida | LGPL-2.1 ou CDDL-1.0 | **Escolhida** para decodificação. Uso sob LGPL com **link dinâmico** (DLL/dylib/so empacotada), mantendo o app com código próprio fechado ou aberto à escolha do autor. |
+| **LibRaw** 0.21.1 | Decodificação RAW (inclui **CR3**), metadados, miniatura embutida | LGPL-2.1 **ou** CDDL-1.0 (à escolha) | **Escolhida e validada.** Usada sob **CDDL-1.0**, compilada **estaticamente** (crate `libraw_rs_vendor`): um único executável, sem DLL/dylib para assinar e empacotar. |
 | libvips | Redimensionamento e operações em imagens grandes com pouca memória | LGPL-2.1+ | Candidata para export (Fase 5). Link dinâmico. Avaliar contra implementação própria em Rust + SIMD. |
 | Little CMS 2 | Gestão de cor (perfis ICC, sRGB/Display P3/Adobe RGB) | MIT | **Escolhida.** |
 | libjpeg-turbo | Codificação JPEG rápida (SIMD) | BSD-3 / IJG / zlib | **Escolhida** para saída JPEG. |
@@ -80,9 +82,20 @@ photoflow-studio/
 | darktable / RawTherapee | Referência de algoritmos | GPL-3 | **Não copiar código** (contaminaria a licença). Ler artigos e documentação, implementar do zero. |
 | Adobe DNG SDK / Camera Raw | — | Proprietário | **Não usar** (regra: sem dependência da Adobe). |
 
-Obrigações práticas da LGPL: bibliotecas em arquivo separado (não estático), aviso de licença e texto da LGPL no instalador, possibilidade de o usuário substituir a DLL. No macOS, as dylibs vão em `Contents/Frameworks` e são assinadas junto com o app.
+Por que CDDL e não LGPL: a LGPL exigiria link dinâmico (ou entregar os objetos para relink) para que o usuário possa trocar a biblioteca. A CDDL-1.0 é por arquivo: permite link estático desde que (1) os arquivos do LibRaw continuem sob CDDL, (2) o código-fonte desses arquivos (e de qualquer modificação neles) esteja disponível e (3) o aviso de licença acompanhe o app. Não modificamos o LibRaw; o texto da licença e o copyright estão em `docs/licencas/` e devem ir no instalador e na tela Sobre. O código próprio do PhotoFlow não é afetado.
 
-**Validação antes de construir o motor RAW (Fase 2, bloqueante):** preciso de arquivos **CR3 reais da Canon EOS Rebel SL3 (250D)** em ISO alto e baixo. Critérios: LibRaw abre 100% dos arquivos; metadados batem com a câmera; demosaico sem artefatos visíveis comparado ao JPEG da câmera; tempo de decodificação medido no Ryzen 5 5600G. Sem esses arquivos, a Fase 2 não começa.
+**Validação do LibRaw com CR3 da SL3 (Fase 2):** feita com 8 arquivos reais da Canon EOS 250D do raw.pixls.us (domínio público, CC0): 4 **RAW** (~26 MB) e 4 **C-RAW** (~14 MB), nas proporções 1:1, 3:2, 4:3 e 16:9, todos ISO 100 com EF 40 mm f/2.8 STM.
+
+| Critério | Resultado |
+|---|---|
+| LibRaw abre os arquivos | 8/8 (RAW e C-RAW) |
+| Metadados (câmera, lente, ISO, exposição, abertura, distância focal, data com fuso, 6000×4000) | Batem com o EXIF da câmera, tanto pelo LibRaw quanto pela leitura direta das caixas CMT1/CMT2 |
+| Demosaico (AHD) comparado ao JPEG da câmera | Sem artefatos visíveis. Mais escuro e plano, como esperado: é o sinal linear sem a curva de tons da Canon. A curva é trabalho do Develop (Fase 4). |
+| Prévia embutida | Caixa `PRVW`: JPEG 1620×1080 de ~350 KB, lido em poucos ms. Há também um JPEG em tamanho cheio no `mdat` e uma miniatura 160×120. |
+
+**Ainda falta:** arquivos do fotógrafo em **ISO alto** (esporte noturno, ginásio). Os de amostra são todos ISO 100: não dizem nada sobre ruído nem sobre o tempo do redutor de ruído. A validação final depende desses arquivos.
+
+Testes: `tests/raw_samples.rs` roda com `PF_RAW_SAMPLES=<pasta com .CR3>`; o CI baixa duas amostras (RAW e C-RAW) e o executa em Windows, macOS e Linux.
 
 ## 5. Pipeline de processamento (planejado a partir da Fase 2)
 
@@ -117,7 +130,29 @@ linear ─► exposição · tons · curvas · HSL · nitidez · redução de ru
 
 Migrações por `PRAGMA user_version`; um catálogo de versão mais nova que o app é recusado (não corrompe). Ao abrir, tarefas que ficaram “em andamento” por fechamento do app são marcadas como **interrompidas**.
 
-## 7. Fase 1: o que está pronto e testado
+## 7. Fase 2: miniaturas e cache de prévias
+
+- Cada foto ganha duas prévias JPEG (qualidade 85): **padrão** (lado maior ≤ 2048 px, usada na visualização ampliada) e **miniatura** (≤ 360 px, usada na grade). Nunca ampliadas além do original.
+- Ficam em `"<catálogo> Previews/"`, ao lado do `.pfcat`, em subpastas pelos 2 últimos caracteres do id. Nunca junto dos originais. Registradas na tabela `previews` com o hash do original: se o arquivo mudar, a prévia é refeita.
+- Origem da imagem:
+  - **CR3**: JPEG da caixa `PRVW` (1620 px). Se não houver rotação, os bytes da câmera são reaproveitados sem recompressão.
+  - **Outros RAW**: maior JPEG embutido pelo LibRaw, rotacionado conforme o `flip`.
+  - **JPEG/PNG/TIFF**: decodificados com a orientação EXIF aplicada.
+- Gerada em segundo plano depois da importação e ao abrir o catálogo, num pool próprio com o número de threads sugerido pelo Hardware Monitor. Cancelável, escrita atômica (`.part` → nome final). Erro em um arquivo é registrado sem parar os demais.
+- A interface carrega as imagens direto do disco (protocolo `asset:` do Tauri, liberado só para a pasta de prévias do catálogo aberto). Nenhuma imagem passa pelo IPC.
+- Library: grade virtualizada com miniaturas, alternância grade/lista, visualização ampliada (Enter/Espaço/duplo clique, ← → navega, Esc fecha) com EXIF, e indicador "Prévias x/y" no topo.
+
+Medições no ambiente de desenvolvimento (Xeon 4 núcleos, build release, arquivos já no cache de disco). **Não representam o Ryzen 5 5600G nem um cartão SD**: servem só para comparar versões do código.
+
+| Operação | Tempo |
+|---|---|
+| Prévias de CR3 da SL3 (via `PRVW`) | ~26 ms por foto em 1 thread; 8 fotos em 0,10 s com 3 threads |
+| Prévias de 408 arquivos mistos (8 CR3 + 400 JPEG) | 8,9 s |
+| Revelação completa LibRaw AHD (6000×4000, 16 bits) | ~2,1 s por foto, 1 thread |
+
+Ferramentas: `cargo run --release -p pf-core --example preview_bench <catálogo>` e `--example raw_validate <pasta>`.
+
+## 8. Fase 1: o que está pronto e testado
 
 - Abrir/criar catálogo (`.pfcat`), lembrar o último, fechar.
 - **Importação** paralela de pasta ou cartão:
@@ -135,23 +170,23 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 - App real aberto em tela virtual e operado: importação de 402 arquivos (400 importados, 1 duplicata, 1 falso rejeitado), busca, seleção, backup e integridade.
 - Benchmark sintético (JPEGs de ~65 KB já em cache): 402 arquivos em 0,17 s. **Não representa um cartão real**: o tempo real será dominado pela leitura do cartão e do tamanho dos CR3 (~25–30 MB). Medir no hardware de referência com `import_bench`.
 
-## 8. Roadmap
+## 9. Roadmap
 
 | Fase | Entrega |
 |---|---|
 | 1 | Fundação (este documento) ✅ |
-| 2 | Validação LibRaw com CR3 da SL3 → decodificação, miniaturas e cache de previews |
+| 2 | Validação LibRaw com CR3 da SL3 → decodificação, miniaturas e cache de previews ✅ (falta validar com ISO alto do fotógrafo) |
 | 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos |
 | 4 | Develop: motor não destrutivo, presets |
 | 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica |
 | 6 | Aceleração por hardware (wgpu), Hardware Monitor completo (GPU), Benchmarks |
 
-## 9. Riscos
+## 10. Riscos
 
 | Risco | Mitigação |
 |---|---|
 | CR3 da SL3 com particularidades (CRX, metadados) | Validação com arquivos reais antes de construir o motor; LibRaw recente |
-| Obrigações da LGPL | Link dinâmico, avisos no instalador, processo de build documentado |
+| Obrigações de licença do LibRaw | Uso sob CDDL-1.0 sem modificações; licença e copyright em `docs/licencas/`, a incluir no instalador e na tela Sobre |
 | Diferença de cor CPU × GPU | GPU só depois da CPU estar correta; testes de diferença de pixels |
 | Desempenho prometido sem medir | Benchmarks reproduzíveis no Ryzen 5 5600G + RX 6600; nenhum número antes disso |
 | Corrupção do catálogo | WAL, transações, backup online verificado, verificação de integridade |

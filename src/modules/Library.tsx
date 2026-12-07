@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { AlertTriangle, CalendarPlus, Copy, Download, Folder, FolderSearch, Images, Search } from "lucide-react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { AlertTriangle, CalendarPlus, Copy, Download, Folder, FolderSearch, Images, LayoutGrid, List, Search, X } from "lucide-react";
 import { api, errMsg, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow } from "../lib/api";
 import { Button, PanelTitle, cx, inputCls, inputSmCls } from "../components/ui";
 import { basename, fmtBytes, fmtCapture, fmtInt } from "../lib/format";
@@ -8,8 +9,12 @@ import { basename, fmtBytes, fmtCapture, fmtInt } from "../lib/format";
 type Source = { kind: "all" } | { kind: "folder"; id: string } | { kind: "event"; id: string } | { kind: "duplicates" };
 const PAGE = 200;
 const ROW_H = 28;
+const CELL_W = 188;
+const CELL_H = 168;
 
-export function Library({ revision, onImport, onChanged }: { revision: number; onImport: () => void; onChanged: () => void }) {
+const src = (p: string | null) => (p ? convertFileSrc(p) : null);
+
+export function Library({ revision, previewTick, onImport, onChanged }: { revision: number; previewTick: number; onImport: () => void; onChanged: () => void }) {
   const [folders, setFolders] = useState<FolderRow[]>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
   const [source, setSource] = useState<Source>({ kind: "all" });
@@ -27,7 +32,12 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
   const listRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewH, setViewH] = useState(600);
+  const [viewW, setViewW] = useState(900);
+  const [view, setView] = useState<"grid" | "list">("grid");
+  const [loupe, setLoupe] = useState(false);
   const reqId = useRef(0);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(search.trim()), 250);
@@ -74,6 +84,28 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
       .finally(() => id === reqId.current && setLoading(false));
   }, [query, revision]);
 
+  // Prévias novas: atualiza só os caminhos das já carregadas, sem perder seleção nem rolagem.
+  useEffect(() => {
+    if (previewTick === 0) return;
+    const n = itemsRef.current.length;
+    if (n === 0 || itemsRef.current.every((p) => p.thumb_path)) return;
+    const t = setTimeout(() => {
+      const id = reqId.current;
+      api
+        .photos({ ...query, offset: 0, limit: Math.min(2000, Math.max(n, PAGE)) })
+        .then((p) => {
+          if (id !== reqId.current) return;
+          const byId = new Map(p.items.map((x) => [x.id, x]));
+          setItems((prev) => prev.map((x) => {
+            const u = byId.get(x.id);
+            return u && (u.thumb_path !== x.thumb_path || u.preview_path !== x.preview_path) ? { ...x, thumb_path: u.thumb_path, preview_path: u.preview_path, width: u.width, height: u.height } : x;
+          }));
+        })
+        .catch(() => {});
+    }, 400);
+    return () => clearTimeout(t);
+  }, [previewTick, query]);
+
   const loadMore = useCallback(() => {
     if (loading || items.length >= total) return;
     const id = reqId.current;
@@ -89,12 +121,21 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setViewH(el.clientHeight));
+    const ro = new ResizeObserver(() => {
+      setViewH(el.clientHeight);
+      setViewW(el.clientWidth);
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const first = Math.max(0, Math.floor(scrollTop / ROW_H) - 10);
-  const last = Math.min(items.length, Math.ceil((scrollTop + viewH) / ROW_H) + 10);
+  const grid = view === "grid";
+  const cols = grid ? Math.max(1, Math.floor((viewW - 12) / CELL_W)) : 1;
+  const rowH = grid ? CELL_H : ROW_H;
+  const rows = Math.ceil(items.length / cols);
+  const firstRow = Math.max(0, Math.floor(scrollTop / rowH) - (grid ? 3 : 10));
+  const lastRow = Math.min(rows, Math.ceil((scrollTop + viewH) / rowH) + (grid ? 3 : 10));
+  const first = firstRow * cols;
+  const last = Math.min(items.length, lastRow * cols);
   useEffect(() => {
     if (last >= items.length - 20) loadMore();
   }, [last, items.length, loadMore]);
@@ -125,23 +166,38 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
   function ensureVisible(i: number) {
     const el = listRef.current;
     if (!el) return;
-    const top = i * ROW_H;
+    const top = Math.floor(i / cols) * rowH;
     if (top < el.scrollTop) el.scrollTop = top;
-    else if (top + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H - el.clientHeight;
+    else if (top + rowH > el.scrollTop + el.clientHeight) el.scrollTop = top + rowH - el.clientHeight;
   }
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const t = e.target as HTMLElement;
       if (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || document.querySelector("[role=dialog]")) return;
+      const move = (d: number) => {
+        e.preventDefault();
+        const i = Math.max(0, Math.min(items.length - 1, cursor + d));
+        select(i, e);
+        ensureVisible(i);
+      };
       if (e.key === "Tab") {
         e.preventDefault();
         setPanels((p) => !p);
-      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      } else if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        const i = Math.max(0, Math.min(items.length - 1, cursor + (e.key === "ArrowDown" ? 1 : -1)));
-        select(i, e);
-        ensureVisible(i);
+        if (items[cursor]) setLoupe((l) => !l);
+      } else if (e.key === "Escape" && loupe) {
+        e.preventDefault();
+        setLoupe(false);
+      } else if (e.key === "ArrowRight" && (grid || loupe)) {
+        move(1);
+      } else if (e.key === "ArrowLeft" && (grid || loupe)) {
+        move(-1);
+      } else if (e.key === "ArrowDown" && !loupe) {
+        move(cols);
+      } else if (e.key === "ArrowUp" && !loupe) {
+        move(-cols);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
         setSelected(new Set(items.map((p) => p.id)));
@@ -245,6 +301,14 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
               <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-3" />
               <input className={cx(inputSmCls, "w-56 pl-7")} placeholder="Nome, câmera, lente…" value={search} onChange={(e) => setSearch(e.target.value)} />
             </div>
+            <div className="flex rounded-md border border-edge-strong" role="group" aria-label="Visualização">
+              {([["grid", LayoutGrid, "Grade"], ["list", List, "Lista"]] as const).map(([id, Icon, label]) => (
+                <button key={id} title={label} aria-label={label} aria-pressed={view === id} onClick={() => { setView(id); setScrollTop(0); listRef.current?.scrollTo({ top: 0 }); }}
+                  className={cx("px-2 py-1", view === id ? "bg-panel-3 text-ink" : "text-ink-3 hover:text-ink")}>
+                  <Icon size={14} />
+                </button>
+              ))}
+            </div>
             <select className={cx(inputSmCls, "w-40")} value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} aria-label="Ordenar">
               <option value="capture">Data de captura</option>
               <option value="name">Nome do arquivo</option>
@@ -255,46 +319,81 @@ export function Library({ revision, onImport, onChanged }: { revision: number; o
         </div>
         {error ? <p className="border-b border-bad/30 bg-bad/10 px-3 py-1.5 text-[12px] text-bad">{error}</p> : null}
 
-        <div className="grid shrink-0 grid-cols-[minmax(0,2.2fr)_70px_150px_minmax(0,1.4fr)_70px_80px_70px_80px] gap-2 border-b border-edge bg-panel px-3 py-1.5 text-[11px] text-ink-3">
-          <span>Arquivo</span><span>Formato</span><span>Captura</span><span>Câmera</span><span className="text-right">ISO</span><span className="text-right">Exposição</span><span className="text-right">f/</span><span className="text-right">Tamanho</span>
-        </div>
-        <div ref={listRef} className="relative min-h-0 flex-1 overflow-auto" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
-          <div style={{ height: items.length * ROW_H }} />
-          {items.slice(first, last).map((p, k) => {
-            const i = first + k;
-            const sel = selected.has(p.id);
-            return (
-              <div
-                key={p.id}
-                onMouseDown={(e) => select(i, e)}
-                onDoubleClick={() => revealItemInDir(p.abs_path).catch((e) => setError(errMsg(e)))}
-                style={{ top: i * ROW_H, height: ROW_H }}
-                className={cx(
-                  "absolute inset-x-0 grid cursor-default grid-cols-[minmax(0,2.2fr)_70px_150px_minmax(0,1.4fr)_70px_80px_70px_80px] items-center gap-2 px-3 text-[12px]",
-                  sel ? "bg-accent/20" : i % 2 ? "bg-panel/40" : "",
-                  i === cursor && "outline -outline-offset-1 outline-accent/60",
-                  p.missing && "text-ink-3",
-                )}
-              >
-                <span className="flex min-w-0 items-center gap-1.5 truncate" title={p.abs_path}>
-                  {p.missing ? <AlertTriangle size={12} className="shrink-0 text-warn" aria-label="Arquivo ausente" /> : null}
-                  {p.file_name}
-                </span>
-                <span className={cx("text-[11px]", p.is_raw ? "text-accent" : "text-ink-2")}>{p.format.toUpperCase()}</span>
-                <span className="tnum text-ink-2">{fmtCapture(p.capture_time)}</span>
-                <span className="truncate text-ink-2">{p.camera_model ?? "—"}</span>
-                <span className="tnum text-right text-ink-2">{p.iso ?? "—"}</span>
-                <span className="tnum text-right text-ink-2">{p.exposure_time ?? "—"}</span>
-                <span className="tnum text-right text-ink-2">{p.f_number != null ? p.f_number.toFixed(1).replace(".", ",") : "—"}</span>
-                <span className="tnum text-right text-ink-2">{fmtBytes(p.size_bytes)}</span>
-              </div>
-            );
-          })}
-          {!loading && items.length === 0 ? <p className="absolute inset-x-0 top-10 text-center text-ink-3">Nenhuma fotografia encontrada.</p> : null}
+        {!grid ? (
+          <div className="grid shrink-0 grid-cols-[minmax(0,2.2fr)_70px_150px_minmax(0,1.4fr)_70px_80px_70px_80px] gap-2 border-b border-edge bg-panel px-3 py-1.5 text-[11px] text-ink-3">
+            <span>Arquivo</span><span>Formato</span><span>Captura</span><span>Câmera</span><span className="text-right">ISO</span><span className="text-right">Exposição</span><span className="text-right">f/</span><span className="text-right">Tamanho</span>
+          </div>
+        ) : null}
+        <div className="relative min-h-0 flex-1">
+          <div ref={listRef} className="absolute inset-0 overflow-auto" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+            <div style={{ height: rows * rowH + (grid ? 12 : 0) }} />
+            {items.slice(first, last).map((p, k) => {
+              const i = first + k;
+              const sel = selected.has(p.id);
+              if (grid) {
+                const thumb = src(p.thumb_path);
+                return (
+                  <div
+                    key={p.id}
+                    onMouseDown={(e) => select(i, e)}
+                    onDoubleClick={() => setLoupe(true)}
+                    style={{ top: Math.floor(i / cols) * CELL_H + 6, left: (i % cols) * CELL_W + 6, width: CELL_W - 8, height: CELL_H - 8 }}
+                    className={cx(
+                      "absolute flex cursor-default flex-col rounded-md p-1.5",
+                      sel ? "bg-accent/25" : "bg-panel hover:bg-panel-2",
+                      i === cursor && "ring-1 ring-accent",
+                    )}
+                    title={p.abs_path}
+                  >
+                    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-sm bg-black/30">
+                      {thumb ? (
+                        <img src={thumb} alt="" loading="lazy" decoding="async" draggable={false} className={cx("max-h-full max-w-full object-contain", p.missing && "opacity-40")} />
+                      ) : (
+                        <span className="text-[11px] text-ink-3">{p.missing ? "Ausente" : p.format.toUpperCase()}</span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex items-center gap-1 text-[11px]">
+                      {p.missing ? <AlertTriangle size={11} className="shrink-0 text-warn" aria-label="Arquivo ausente" /> : null}
+                      <span className="min-w-0 flex-1 truncate text-ink-2">{p.file_name}</span>
+                      <span className={cx("text-[10px]", p.is_raw ? "text-accent" : "text-ink-3")}>{p.format.toUpperCase()}</span>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={p.id}
+                  onMouseDown={(e) => select(i, e)}
+                  onDoubleClick={() => setLoupe(true)}
+                  style={{ top: i * ROW_H, height: ROW_H }}
+                  className={cx(
+                    "absolute inset-x-0 grid cursor-default grid-cols-[minmax(0,2.2fr)_70px_150px_minmax(0,1.4fr)_70px_80px_70px_80px] items-center gap-2 px-3 text-[12px]",
+                    sel ? "bg-accent/20" : i % 2 ? "bg-panel/40" : "",
+                    i === cursor && "outline -outline-offset-1 outline-accent/60",
+                    p.missing && "text-ink-3",
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 truncate" title={p.abs_path}>
+                    {p.missing ? <AlertTriangle size={12} className="shrink-0 text-warn" aria-label="Arquivo ausente" /> : null}
+                    {p.file_name}
+                  </span>
+                  <span className={cx("text-[11px]", p.is_raw ? "text-accent" : "text-ink-2")}>{p.format.toUpperCase()}</span>
+                  <span className="tnum text-ink-2">{fmtCapture(p.capture_time)}</span>
+                  <span className="truncate text-ink-2">{p.camera_model ?? "—"}</span>
+                  <span className="tnum text-right text-ink-2">{p.iso ?? "—"}</span>
+                  <span className="tnum text-right text-ink-2">{p.exposure_time ?? "—"}</span>
+                  <span className="tnum text-right text-ink-2">{p.f_number != null ? p.f_number.toFixed(1).replace(".", ",") : "—"}</span>
+                  <span className="tnum text-right text-ink-2">{fmtBytes(p.size_bytes)}</span>
+                </div>
+              );
+            })}
+            {!loading && items.length === 0 ? <p className="absolute inset-x-0 top-10 text-center text-ink-3">Nenhuma fotografia encontrada.</p> : null}
+          </div>
+          {loupe && current ? <Loupe photo={current} index={cursor} total={total} onClose={() => setLoupe(false)} /> : null}
         </div>
         <div className="flex h-6 shrink-0 items-center gap-3 border-t border-edge bg-panel px-3 text-[11px] text-ink-3">
           <span>{loading ? "Carregando…" : `${fmtInt(items.length)} de ${fmtInt(total)} carregadas`}</span>
-          <span className="ml-auto">Tab: painéis · ↑↓: navegar · Shift/Ctrl: seleção · duplo clique: mostrar no disco</span>
+          <span className="ml-auto">Tab: painéis · setas: navegar · Enter/espaço: ampliar · Shift/Ctrl: seleção</span>
         </div>
       </section>
 
@@ -328,17 +427,47 @@ function SideItem({ active, onClick, icon, label, title, count, warn }: { active
   );
 }
 
+function Loupe({ photo, index, total, onClose }: { photo: PhotoRow; index: number; total: number; onClose: () => void }) {
+  const preview = src(photo.preview_path);
+  return (
+    <div className="absolute inset-0 z-10 flex flex-col bg-[#0b0b0d]" onDoubleClick={onClose}>
+      <div className="flex h-9 shrink-0 items-center gap-3 px-3 text-[12px] text-ink-2">
+        <span className="font-medium text-ink">{photo.file_name}</span>
+        <span className="tnum text-ink-3">{fmtInt(index + 1)} de {fmtInt(total)}</span>
+        <span className="tnum text-ink-3">
+          {[photo.iso ? `ISO ${photo.iso}` : null, photo.exposure_time, photo.f_number != null ? `f/${photo.f_number}` : null, photo.focal_length != null ? `${photo.focal_length} mm` : null].filter(Boolean).join(" · ")}
+        </span>
+        <button className="ml-auto rounded-md p-1 text-ink-3 hover:bg-panel-3 hover:text-ink" onClick={onClose} aria-label="Fechar visualização ampliada" title="Fechar (Esc)">
+          <X size={16} />
+        </button>
+      </div>
+      <div className="flex min-h-0 flex-1 items-center justify-center p-4">
+        {preview ? (
+          <img key={photo.id} src={preview} alt={photo.file_name} draggable={false} className="max-h-full max-w-full object-contain" />
+        ) : (
+          <p className="text-[12.5px] text-ink-3">{photo.missing ? "Arquivo não encontrado no disco." : "Gerando prévia…"}</p>
+        )}
+      </div>
+      <p className="pb-2 text-center text-[11px] text-ink-3">Prévia gerada pela câmera (JPEG embutido). ← → navegar · Esc fechar</p>
+    </div>
+  );
+}
+
 function InfoPanel({ photo, events, onReveal }: { photo: PhotoRow | null; events: EventRow[]; onReveal: (path: string) => void }) {
   return (
     <aside className="w-72 shrink-0 overflow-auto border-l border-edge bg-panel">
       <PanelTitle>Informações</PanelTitle>
       {photo ? (
         <div className="px-3 pb-4 text-[12px]">
+          {photo.thumb_path ? (
+            <div className="mb-3 flex h-44 items-center justify-center rounded-md bg-black/30">
+              <img src={src(photo.thumb_path) ?? undefined} alt="" className="max-h-full max-w-full object-contain" draggable={false} />
+            </div>
+          ) : null}
           <p className="mb-1 font-medium break-all">{photo.file_name}</p>
           {photo.missing ? (
             <p className="mb-2 flex items-center gap-1.5 rounded-md bg-warn/10 px-2 py-1 text-[11.5px] text-warn"><AlertTriangle size={12} /> Arquivo não encontrado no disco</p>
           ) : null}
-          <p className="mb-3 text-[11px] text-ink-3">A pré-visualização das imagens chega na Fase 2, junto com o motor RAW.</p>
           <dl className="space-y-1.5">
             {[
               ["Formato", `${photo.format.toUpperCase()}${photo.is_raw ? " (RAW)" : ""}`],
@@ -359,9 +488,6 @@ function InfoPanel({ photo, events, onReveal }: { photo: PhotoRow | null; events
               </div>
             ))}
           </dl>
-          {photo.format === "cr3" && !photo.capture_time ? (
-            <p className="mt-3 text-[11px] text-ink-3">Metadados de CR3 serão lidos pelo LibRaw na Fase 2. Nada é inventado até lá.</p>
-          ) : null}
           <div className="mt-3 border-t border-edge pt-3">
             <p className="mb-1 text-[11px] text-ink-3">Local</p>
             <p className="font-mono text-[10.5px] break-all text-ink-2">{photo.abs_path}</p>
