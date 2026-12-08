@@ -160,6 +160,12 @@ pub fn generate(job: &PreviewJob, dir: &Path) -> Result<PreviewResult> {
             (orient_exif(img, job.orientation), None)
         }
         None if format.is_raw() => load_raw(src)?,
+        // JPEG: decodificado já reduzido (DCT em M/8) para perto de 2048 px.
+        None if format == Format::Jpeg => match crate::jpeg::decode_file(src, Some(STANDARD_SIDE))?
+        {
+            Some(d) => (DynamicImage::ImageRgb8(d.image), None),
+            None => (load_raster(src)?, None),
+        },
         None => (load_raster(src)?, None),
     };
 
@@ -249,9 +255,21 @@ pub fn write_edited(
     let (std_rel, thumb_rel) = relative_paths(photo_id);
     let std_rel = std_rel.replace("-s.jpg", &format!("-s-v{version}.jpg"));
     let thumb_rel = thumb_rel.replace("-t.jpg", &format!("-t-v{version}.jpg"));
-    let img = DynamicImage::ImageRgb8(img.clone());
-    let standard = fit(&img, STANDARD_SIDE, FilterType::CatmullRom);
-    let thumb = fit(&standard, THUMB_SIDE, FilterType::Triangle);
+    let fit8 = |src: &image::RgbImage, side: u32| -> Result<image::RgbImage> {
+        let (w, h) = src.dimensions();
+        if w.max(h) <= side {
+            return Ok(src.clone());
+        }
+        let s = side as f32 / w.max(h) as f32;
+        crate::jpeg::resize_rgb8(
+            src,
+            ((w as f32 * s).round() as u32).max(1),
+            ((h as f32 * s).round() as u32).max(1),
+            false,
+        )
+    };
+    let standard = DynamicImage::ImageRgb8(fit8(img, STANDARD_SIDE)?);
+    let thumb = DynamicImage::ImageRgb8(fit8(standard.as_rgb8().expect("rgb8"), THUMB_SIDE)?);
     write_jpeg(&standard, &dir.join(&std_rel))?;
     write_jpeg(&thumb, &dir.join(&thumb_rel))?;
     Ok((
@@ -268,12 +286,12 @@ fn fit(img: &DynamicImage, side: u32, filter: FilterType) -> DynamicImage {
 }
 
 fn write_jpeg(img: &DynamicImage, dest: &Path) -> Result<()> {
-    write_atomic(dest, |f| {
-        let mut w = std::io::BufWriter::new(f);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, JPEG_QUALITY);
-        img.to_rgb8()
-            .write_with_encoder(enc)
-            .map_err(|e| Error::Other(e.to_string()))
+    let bytes = match img {
+        DynamicImage::ImageRgb8(rgb) => crate::jpeg::encode(rgb, JPEG_QUALITY, 72)?,
+        other => crate::jpeg::encode(&other.to_rgb8(), JPEG_QUALITY, 72)?,
+    };
+    write_atomic(dest, |mut f| {
+        std::io::Write::write_all(&mut f, &bytes).map_err(|e| Error::Other(e.to_string()))
     })
 }
 

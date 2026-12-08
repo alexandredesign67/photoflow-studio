@@ -25,7 +25,7 @@ Regras globais (valem para todos os módulos):
 └───────────────────────────────────────────────▲─────────────────────────────────────────────────────┘
 ┌───────────────────────────────── crates/pf-core (motor, sem UI) ───────────────────────────────────┐
 │ catalog (SQLite) · import · formats · metadata · paths (E/S segura) · hardware · raw (LibRaw) · previews │
-│ Planejado: pipeline (Rayon + wgpu) · color (Little CMS) · encode (libjpeg-turbo) · export              │
+│ develop · export · jpeg (libjpeg-turbo) · Planejado: GPU (wgpu) · color (Little CMS)                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
  * desabilitado até a fase correspondente
 ```
@@ -77,7 +77,8 @@ photoflow-studio/
 | **LibRaw** 0.21.1 | Decodificação RAW (inclui **CR3**), metadados, miniatura embutida | LGPL-2.1 **ou** CDDL-1.0 (à escolha) | **Escolhida e validada.** Usada sob **CDDL-1.0**, compilada **estaticamente** (crate `libraw_rs_vendor`): um único executável, sem DLL/dylib para assinar e empacotar. |
 | libvips | Redimensionamento e operações em imagens grandes com pouca memória | LGPL-2.1+ | Candidata para export (Fase 5). Link dinâmico. Avaliar contra implementação própria em Rust + SIMD. |
 | Little CMS 2 | Gestão de cor (perfis ICC, sRGB/Display P3/Adobe RGB) | MIT | **Escolhida.** |
-| libjpeg-turbo | Codificação JPEG rápida (SIMD) | BSD-3 / IJG / zlib | **Escolhida** para saída JPEG. |
+| libjpeg-turbo 3.1 | Decodificação e codificação JPEG rápidas (SIMD) | IJG + BSD-3 (SIMD em zlib) | **Em uso.** Compilada estaticamente pela crate `turbojpeg` (precisa de CMake e NASM no build). Licenças em `docs/licencas/libjpeg-turbo-*`, a incluir no instalador e na tela Sobre. |
+| fast_image_resize 6 | Redimensionamento com SIMD (AVX2/SSE4.1/NEON) | MIT / Apache-2.0 | **Em uso** no export e nas prévias. |
 | RawSpeed | Decodificação RAW (darktable) | LGPL-2.1 | Alternativa; menos completa para CR3 em versões estáveis. |
 | rawler | Decodificador RAW em Rust | LGPL-2.1 | Acompanhar; ainda não substitui o LibRaw para CR3 com confiança. |
 | darktable / RawTherapee | Referência de algoritmos | GPL-3 | **Não copiar código** (contaminaria a licença). Ler artigos e documentação, implementar do zero. |
@@ -191,7 +192,7 @@ Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoo
 
 **Prévias:** ao gravar, miniatura e prévia padrão são refeitas a partir da revelação, com nome por versão (`…-t-v3.jpg`), e as antigas apagadas. Library, Culling e a tira passam a mostrar a foto editada.
 
-**Interface:** controles com antes/depois (`\`), desfazer (Ctrl+Z, um passo por gesto), copiar/colar ajustes (Ctrl+Shift+C/V), duplo clique zera um controle, histórico de versões, presets (criar a partir da foto atual, aplicar, excluir, importar do Lightroom, exportar) e "Sincronizar com a tira" (mesmos ajustes para as fotos do filtro, prévias refeitas em segundo plano). Gravação automática 0,7 s depois do último ajuste e ao trocar de foto.
+**Interface:** controles com antes/depois (`\`), desfazer (Ctrl+Z, um passo por gesto), copiar/colar ajustes (Ctrl+Shift+C/V), duplo clique zera um controle, histórico de versões, presets (criar a partir da foto atual, aplicar, excluir, importar do Lightroom, exportar) e "Sincronizar com a tira" (mesmos ajustes para as fotos do filtro, prévias refeitas em segundo plano). Cada preset tem "Aplicar a todas" (as fotos do filtro, ou só as selecionadas), com confirmação; dá para voltar pelo histórico de cada foto. As prévias de JPEG são refeitas pelo caminho rápido do export (decodificação reduzida + LUT), em todas as threads: 2000 fotos em ~92 s no Xeon de 4 vCPU (antes ~4,5 min). Gravação automática 0,7 s depois do último ajuste e ao trocar de foto.
 
 **Medido** (Xeon 4 núcleos do ambiente de desenvolvimento, build release, CR3 da SL3):
 
@@ -242,7 +243,12 @@ Ainda **não** existe: recorte/endireitar, correção de lente, máscaras locais
 
 ## 10. Fase 5: Exportação
 
-**Motor** (`crates/pf-core/src/export.rs`). Cada foto é revelada **a partir do original** com a edição atual, em resolução total ou, se a saída couber em metade do sensor, em meia resolução (mais rápido). Redimensionamento Lanczos no espaço linear, depois a revelação, nitidez de saída, marca d'água e JPEG.
+**Motor** (`crates/pf-core/src/export.rs`). Cada foto é revelada **a partir do original** com a edição atual.
+
+- **JPEG (caminho rápido, o fluxo principal):** libjpeg-turbo decodifica já reduzido pela escala do DCT (1/2, 1/4… escolhe a menor que ainda tenha pelo menos o tamanho final), redimensionamento Lanczos3 com SIMD em sRGB 8 bits até o tamanho final, revelação **no tamanho final** por uma tabela 3D (LUT 65³ calculada com a fórmula exata e interpolação tetraédrica; diferença máxima de 3 níveis em 255, média 0,03, teste `lut3_render_matches_exact_render`), depois nitidez/ruído do Develop, nitidez de saída (em faixas de 32 linhas), marca d'água e codificação libjpeg-turbo (4:4:4 de q90 para cima, 4:2:0 abaixo).
+- **RAW e outros formatos:** caminho antigo, em ponto flutuante linear: resolução total ou, se a saída couber em metade do sensor, meia resolução.
+
+O limite "até N K" usa busca por interpolação (aceita entre 95% e 100% do limite), em geral 2–3 codificações em vez de 7.
 
 **Perfil** (`export_profiles`, JSON):
 
@@ -256,23 +262,27 @@ Ainda **não** existe: recorte/endireitar, correção de lente, máscaras locais
 
 Quatro perfis vêm prontos (Esportivo Full, Entrega HD, Instagram, Sem marca d'água); podem ser editados, não excluídos. Marca d'água (PNG com transparência, 9 posições, tamanho, opacidade, margem) e autoria ficam no catálogo, com prévia ao vivo.
 
-**Fila:** cada trabalho guarda uma cópia do perfil e o estado de cada foto. Um trabalho por vez, fotos em paralelo limitadas pela memória (~0,8 GB por foto em resolução total, ~0,25 GB em meia). Pausar, cancelar, retomar (as prontas não são refeitas); se o app fechar no meio, o trabalho fica "interrompido" e pode ser retomado.
+**Fila:** cada trabalho guarda uma cópia do perfil e o estado de cada foto. Um trabalho por vez; usa **todas as threads lógicas** da CPU (12 no Ryzen 5 5600G), limitadas pela memória livre (estimativa por foto: RAW 0,8 GB em resolução total / 0,25 GB em meia; JPEG 0,3 GB em resolução total / 0,15 GB reduzido). A fila mostra fotos por segundo, tempo restante e, no fim, a duração e a média. Pausar, cancelar, retomar (as prontas não são refeitas); se o app fechar no meio, o trabalho fica "interrompido" e pode ser retomado.
 
 **Gravação segura:** arquivo temporário na pasta de destino, `fsync`, renomeação **sem sobrescrever** (nome existente ganha " (2)"); permissão 0644 no Linux/macOS. Os originais nunca são abertos para escrita.
 
 **Exportação inteligente:** opção de pular fotos já exportadas para a mesma pasta com a mesma edição e a mesma configuração (perfil + marca d'água + autoria), cujo arquivo ainda existe.
 
-**Medido** (Xeon 4 núcleos, build release, CR3 da SL3 6000×4000, 1 thread por foto; `--example export_bench`):
+**Medido em JPEG** (Xeon 4 vCPU do ambiente de desenvolvimento, build release, JPEG 6000×4000 de ~11 MB, ajustes básicos + nitidez de saída; `--example export_bench`):
 
-| Perfil | Tempo por foto | Arquivo |
-|---|---|---|
-| Resolução total, q92 | ~2,9 s | 5,7 MB |
-| Aresta longa 2048, q90 | ~0,70 s | 0,6 MB |
-| Aresta longa 1350, q88 | ~0,60 s | 0,3 MB |
-| Aresta longa 3450, q81, nitidez tela | ~2,9 s | 1,0 MB |
-| Aresta longa 3450, q90, nitidez, até 1000 K | ~4,0 s | ≤ 1000 K |
+| Perfil | 1 thread, por foto | 4 threads | 2000 fotos (projetado) |
+|---|---|---|---|
+| Aresta longa 3450, nitidez tela | ~0,32 s (antes ~0,95 s) | 12,2 fotos/s (antes ~3,5) | ~2 min 45 s |
+| Aresta longa 2048, q90 | — | 27,8 fotos/s | ~72 s |
+| Aresta longa 1350 | — | 42 fotos/s | ~48 s |
 
-Com mais núcleos, várias fotos andam ao mesmo tempo. No Ryzen 5 5600G ainda não foi medido.
+Custo por foto em 3450 px, 1 thread (`--example export_stages`): decodificar ~100 ms (o limite agora; é a decodificação de entropia do JPEG, não paraleliza dentro de uma foto), redimensionar ~45 ms, revelar ~118 ms, nitidez ~55 ms, codificar ~18 ms. No app, 408 fotos de teste (a maioria 1600 px) saíram em 12 s (32,8 fotos/s).
+
+**No Ryzen 5 5600G** (6 núcleos/12 threads, mais rápido por núcleo que este Xeon) espera-se cerca de 2,5–3× estes números, mas **não foi medido**: a fila mostra fotos/s para conferir. Disco: SSD é recomendado; com 11 MB por foto, 2000 fotos são ~22 GB de leitura.
+
+**RAW** (CR3 da SL3, 1 thread por foto, caminho antigo): resolução total q92 ~2,9 s; 2048 px ~0,70 s; 3450 px com nitidez ~2,9 s.
+
+**GPU:** ainda não usada (Fase 6). Com o caminho acima o gargalo é a decodificação JPEG, que roda na CPU em qualquer programa; a GPU ajuda em filtros pesados (redução de ruído, HSL) em resolução alta.
 
 **Ainda não existe:** TIFF/PNG/DNG de saída, espaços de cor além de sRGB (Display P3, Adobe RGB), 16 bits, saída HDR, marca d'água de texto, tamanho em cm/polegadas e perfis ICC embutidos (o arquivo é sRGB sem ICC, que navegadores e redes sociais tratam como sRGB).
 

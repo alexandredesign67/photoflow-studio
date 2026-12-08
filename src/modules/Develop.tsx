@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { ClipboardCopy, ClipboardPaste, FileDown, FileUp, Plus, RotateCcw, Trash2, Undo2, X } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, FileDown, FileUp, Layers, Plus, RotateCcw, Trash2, Undo2, X } from "lucide-react";
 import {
   api, errMsg, type DevelopParams, type EditRow, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow, type PresetImportResult, type PresetRow,
 } from "../lib/api";
@@ -205,6 +205,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   const [newPreset, setNewPreset] = useState<string | null>(null);
   const [importReport, setImportReport] = useState<PresetImportResult[] | null>(null);
   const [syncAsk, setSyncAsk] = useState(false);
+  const [presetAsk, setPresetAsk] = useState<PresetRow | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const [stripLeft, setStripLeft] = useState(0);
@@ -231,7 +232,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
 
   useEffect(() => {
     const id = ++reqId.current;
-    api.photos({ ...query, offset: 0, limit: 2000 })
+    api.photos({ ...query, offset: 0, limit: 50000 })
       .then((p) => {
         if (id !== reqId.current) return;
         setItems(p.items);
@@ -246,7 +247,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
     if (previewTick === 0) return;
     const t = setTimeout(() => {
       const id = reqId.current;
-      api.photos({ ...query, offset: 0, limit: 2000 }).then((p) => {
+      api.photos({ ...query, offset: 0, limit: 50000 }).then((p) => {
         if (id !== reqId.current) return;
         const byId = new Map(p.items.map((x) => [x.id, x]));
         setItems((prev) => prev.map((x) => byId.get(x.id) ?? x));
@@ -455,6 +456,17 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
     try { await api.deletePreset(p.id); setPresets((l) => l.filter((x) => x.id !== p.id)); }
     catch (e) { setError(errMsg(e)); }
   };
+  /** Aplica um preset a todas as fotos da tira (filtro atual) de uma vez. */
+  const applyPresetAll = async (p: PresetRow) => {
+    setPresetAsk(null);
+    try {
+      const params = normalize(p.params);
+      const others = items.filter((x) => x.id !== opened?.id).map((x) => x.id);
+      const n = others.length ? await api.applyEdit(others, params, `Preset ${p.name}`) : 0;
+      if (opened) change(params); // a foto aberta também, pelo caminho normal (com desfazer)
+      setNotice(`Preset “${p.name}” aplicado a ${fmtInt(n + (opened ? 1 : 0))} fotos; miniaturas sendo refeitas`);
+    } catch (e) { setError(errMsg(e)); }
+  };
   const syncAll = async () => {
     setSyncAsk(false);
     try {
@@ -501,6 +513,10 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
               <button className="min-w-0 flex-1 truncate px-2 py-1 text-left text-[12.5px] text-ink-2 hover:text-ink" title={describe(p.params)} onClick={() => applyPreset(p)} disabled={!opened}>
                 {p.name}
               </button>
+              <button className="invisible p-1 text-ink-3 group-hover:visible hover:text-ink" title={`Aplicar a todas as ${fmtInt(items.length)} fotos da tira`} aria-label={`Aplicar preset ${p.name} a todas as fotos da tira`}
+                onClick={() => setPresetAsk(p)} disabled={items.length === 0}>
+                <Layers size={12} />
+              </button>
               <button className="invisible p-1 text-ink-3 group-hover:visible hover:text-ink" title="Exportar preset (.pfpreset)" aria-label={`Exportar preset ${p.name}`} onClick={() => exportPreset(p)}>
                 <FileUp size={12} />
               </button>
@@ -508,6 +524,15 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
                 <Trash2 size={12} />
               </button>
             </div>
+            {presetAsk?.id === p.id ? (
+              <div className="mx-2 my-1 rounded-md border border-edge-strong p-2 text-[11.5px] text-ink-2">
+                Aplicar “{p.name}” às {fmtInt(items.length)} fotos da tira? Os ajustes atuais de cada uma são substituídos; dá para voltar pelo histórico.
+                <div className="mt-2 flex gap-1">
+                  <Button variant="primary" className="h-6 px-2 text-[11.5px]" onClick={() => applyPresetAll(p)}>Aplicar a todas</Button>
+                  <Button variant="ghost" className="h-6 px-2 text-[11.5px]" onClick={() => setPresetAsk(null)}>Cancelar</Button>
+                </div>
+              </div>
+            ) : null}
             </div>
           ))}
         </div>

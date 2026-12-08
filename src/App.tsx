@@ -18,11 +18,11 @@ import { basename, fmtInt } from "./lib/format";
 export type Module = "dashboard" | "library" | "culling" | "develop" | "export" | "presets" | "hardware" | "history" | "settings";
 
 const MAIN: Array<{ id: Module; label: string; phase?: string }> = [
-  { id: "dashboard", label: "Dashboard" },
-  { id: "library", label: "Library" },
-  { id: "culling", label: "Culling" },
-  { id: "develop", label: "Develop" },
-  { id: "export", label: "Export" },
+  { id: "dashboard", label: "Início" },
+  { id: "library", label: "Biblioteca" },
+  { id: "culling", label: "Triagem" },
+  { id: "develop", label: "Revelação" },
+  { id: "export", label: "Exportar" },
 ];
 
 export type ImportState = { progress: ImportProgress | null; report: ImportReport | null; error: string | null; running: boolean };
@@ -113,7 +113,7 @@ export default function App() {
             </button>
           ) : null}
           {([
-            ["hardware", "Hardware Monitor", Activity],
+            ["hardware", "Monitor do sistema", Activity],
             ["history", "Histórico", Clock3],
             ["settings", "Configurações", SettingsIcon],
           ] as const).map(([id, label, Icon]) => (

@@ -21,7 +21,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::Catalog;
-use crate::develop::{DevelopParams, WorkingImage, decode_linear_ex, render};
+use crate::develop::{DevelopParams, WorkingImage, decode_linear_ex, render, render_rgb8_image};
 use crate::error::{Error, Result};
 use crate::formats::Format;
 use crate::now_rfc3339;
@@ -112,7 +112,7 @@ impl Default for OutputSharpen {
 
 impl OutputSharpen {
     /// (raio em pixels, intensidade) da máscara de nitidez.
-    fn strength(&self, long_edge: u32) -> (f32, f32) {
+    pub fn strength(&self, long_edge: u32) -> (f32, f32) {
         // No papel o ponto é maior: raio maior em imagens grandes; brilhante pede menos
         // intensidade que fosco (o papel fosco espalha a tinta).
         let radius = match self.target.as_str() {
@@ -289,6 +289,10 @@ pub struct ExportProgress {
     pub skipped: usize,
     pub current: Option<String>,
     pub status: String,
+    /// Fotos concluídas (prontas, puladas ou com erro) desde que este trabalho começou ou
+    /// foi retomado, e o tempo gasto nisso: a interface mostra fotos/s e o tempo restante.
+    pub run_done: usize,
+    pub elapsed_ms: u64,
 }
 
 /// Uma foto a exportar, com tudo o que é preciso para revelá-la e nomeá-la.
@@ -972,14 +976,19 @@ fn xmp_packet(it: &ExportItem, ident: &Identity, m: &MetadataOptions) -> String 
     )
 }
 
-/// Insere segmentos APP1 logo depois do SOI do JPEG.
+/// Insere segmentos APP1 logo depois do SOI do JPEG (e do JFIF/APP0, se houver, que
+/// pela norma vem primeiro).
 fn insert_app1(jpeg: Vec<u8>, segments: &[Vec<u8>]) -> Vec<u8> {
     if segments.is_empty() || jpeg.len() < 2 || jpeg[0..2] != [0xFF, 0xD8] {
         return jpeg;
     }
+    let mut at = 2;
+    if jpeg.len() > 6 && jpeg[2..4] == [0xFF, 0xE0] {
+        at = (4 + u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize).min(jpeg.len());
+    }
     let mut out =
         Vec::with_capacity(jpeg.len() + segments.iter().map(|s| s.len() + 4).sum::<usize>());
-    out.extend_from_slice(&jpeg[0..2]);
+    out.extend_from_slice(&jpeg[0..at]);
     for s in segments {
         let len = s.len() + 2;
         if len > 0xFFFF {
@@ -988,8 +997,29 @@ fn insert_app1(jpeg: Vec<u8>, segments: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(&[0xFF, 0xE1, (len >> 8) as u8, (len & 0xFF) as u8]);
         out.extend_from_slice(s);
     }
-    out.extend_from_slice(&jpeg[2..]);
+    out.extend_from_slice(&jpeg[at..]);
     out
+}
+
+/// Caminho rápido para JPEG: decodifica já reduzido (DCT em M/8), redimensiona em 8 bits
+/// com SIMD direto para o tamanho final e revela nesse tamanho pela tabela 3D
+/// ([`render_rgb8_image`]). `None`: não é JPEG ou o libjpeg-turbo recusou o arquivo.
+fn fast_jpeg_render(
+    it: &ExportItem,
+    settings: &ExportSettings,
+    need_long: Option<u32>,
+) -> Result<Option<RgbImage>> {
+    if it.format != Format::Jpeg {
+        return Ok(None);
+    }
+    let Some(dec) = crate::jpeg::decode_file(&it.path, need_long)? else {
+        return Ok(None);
+    };
+    let (tw, th) = settings.target_size(dec.image.width(), dec.image.height());
+    let img = crate::jpeg::resize_rgb8(&dec.image, tw, th, true)?;
+    drop(dec.image);
+    let scale = tw.max(th) as f32 / dec.full_long.max(1) as f32;
+    Ok(Some(render_rgb8_image(&img, scale, &it.params)))
 }
 
 /// Revela, redimensiona, aplica marca d'água e codifica uma foto. Devolve o JPEG.
@@ -1011,17 +1041,24 @@ pub fn render_for_export(
         }
         _ => None,
     };
-    let (lin, kind, full_long) = decode_linear_ex(&it.path, it.format, need_long)?;
-    let (tw, th) = settings.target_size(lin.width(), lin.height());
-    let lin = if (tw, th) != lin.dimensions() {
-        image::imageops::resize(&lin, tw, th, FilterType::Lanczos3)
-    } else {
-        lin
+    let mut img = match fast_jpeg_render(it, settings, need_long)? {
+        Some(img) => img,
+        None => {
+            let (lin, kind, full_long) = decode_linear_ex(&it.path, it.format, need_long)?;
+            let (tw, th) = settings.target_size(lin.width(), lin.height());
+            let lin = if (tw, th) != lin.dimensions() {
+                image::imageops::resize(&lin, tw, th, FilterType::Lanczos3)
+            } else {
+                lin
+            };
+            let scale = lin.width().max(lin.height()) as f32 / full_long.max(1) as f32;
+            render(
+                &WorkingImage::from_linear(lin, kind).with_scale(scale),
+                &it.params,
+            )
+            .image
+        }
     };
-    let scale = lin.width().max(lin.height()) as f32 / full_long.max(1) as f32;
-    let work = WorkingImage::from_linear(lin, kind).with_scale(scale);
-    let mut img = render(&work, &it.params).image;
-    drop(work);
     if let Some(sh) = &settings.sharpen {
         let (radius, amount) = sh.strength(img.width().max(img.height()));
         unsharp_luma(&mut img, radius, amount);
@@ -1043,12 +1080,10 @@ pub fn render_for_export(
         segs.push(s);
     }
     let encode = |q: u8| -> Result<Vec<u8>> {
-        let mut jpeg = Vec::with_capacity((img.len() / 5).max(1024));
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, q);
-        enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(settings.dpi.max(1)));
-        enc.encode_image(&img)
-            .map_err(|e| Error::Other(e.to_string()))?;
-        Ok(insert_app1(jpeg, &segs))
+        Ok(insert_app1(
+            crate::jpeg::encode(&img, q, settings.dpi)?,
+            &segs,
+        ))
     };
     let first = encode(settings.quality)?;
     let Some(kb) = settings.max_kb else {
@@ -1058,19 +1093,35 @@ pub fn render_for_export(
     if first.len() <= limit {
         return Ok(first);
     }
-    // Busca binária pela maior qualidade que cabe no limite (mínimo 10).
-    let (mut lo, mut hi) = (10u8, settings.quality.saturating_sub(1).max(10));
+    // Maior qualidade que cabe no limite (mínimo 10). Busca por interpolação entre a última
+    // qualidade que coube e a última que não coube (o tamanho cresce com a qualidade): em
+    // geral 2–4 codificações em vez das ~6 de uma busca binária. Aceita logo que ficar
+    // entre 95% e 100% do limite.
+    let (mut lo, mut lo_size) = (9u8, 0usize); // 9: "nada coube ainda"
+    let (mut hi, mut hi_size) = (settings.quality, first.len());
     let mut best: Option<Vec<u8>> = None;
-    while lo <= hi {
-        let q = lo + (hi - lo) / 2;
+    while hi - lo > 1 {
+        let q = if lo < 10 {
+            // Primeiro palpite: tamanho ~ proporcional à qualidade abaixo de 90.
+            let guess = (settings.quality as f64 * limit as f64 / hi_size as f64 * 0.9) as i64;
+            guess.clamp(10, hi as i64 - 1) as u8
+        } else {
+            let t = (limit - lo_size) as f64 / (hi_size - lo_size).max(1) as f64;
+            ((lo as f64 + t * (hi - lo) as f64).floor() as u8).clamp(lo + 1, hi - 1)
+        };
         let out = encode(q)?;
         if out.len() <= limit {
+            let close = out.len() * 100 >= limit * 95;
+            (lo, lo_size) = (q, out.len());
             best = Some(out);
-            lo = q + 1;
-        } else if q == 10 {
-            break;
+            if close {
+                break;
+            }
         } else {
-            hi = q - 1;
+            if q == 10 {
+                break;
+            }
+            (hi, hi_size) = (q, out.len());
         }
     }
     best.ok_or_else(|| {
@@ -1086,56 +1137,93 @@ pub fn unsharp_luma(img: &mut RgbImage, radius: f32, amount: f32) {
     if w < 3 || h < 3 || amount <= 0.0 {
         return;
     }
-    let luma: Vec<f32> = img
-        .pixels()
-        .map(|p| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
-        .collect();
-    let blurred = gaussian_blur(&luma, w, h, radius);
+    let k = gaussian_kernel(radius);
+    let r = k.len() / 2;
+    // Faixas de linhas em paralelo; cada faixa lê `r` linhas a mais em cima e embaixo e
+    // trabalha só com buffers pequenos (cabem no cache), sem cópias da foto inteira.
+    const STRIP: usize = 32;
+    let src = img.as_raw().clone();
+    let luma_row = |y: usize, out: &mut [f32]| {
+        let row = &src[y * w * 3..(y + 1) * w * 3];
+        for (o, p) in out.iter_mut().zip(row.chunks_exact(3)) {
+            *o = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+        }
+    };
     // Limiar pequeno: não realça o ruído de áreas lisas.
     const THRESHOLD: f32 = 1.5;
-    for (i, p) in img.pixels_mut().enumerate() {
-        let d = luma[i] - blurred[i];
-        if d.abs() <= THRESHOLD {
-            continue;
-        }
-        let add = amount * (d - THRESHOLD * d.signum());
-        for c in p.0.iter_mut() {
-            *c = (*c as f32 + add).round().clamp(0.0, 255.0) as u8;
-        }
-    }
+    let data: &mut [u8] = img;
+    data.par_chunks_mut(w * 3 * STRIP)
+        .enumerate()
+        .for_each(|(s, dst)| {
+            let y0 = s * STRIP;
+            let rows = dst.len() / (w * 3);
+            // Linhas y0-r .. y0+rows+r (bordas repetidas), luma e desfoque horizontal.
+            let total = rows + 2 * r;
+            let mut luma = vec![0f32; w];
+            let mut hb = vec![0f32; total * w];
+            let mut center = vec![0f32; rows * w];
+            for t in 0..total {
+                let y = (y0 as isize + t as isize - r as isize).clamp(0, h as isize - 1) as usize;
+                luma_row(y, &mut luma);
+                blur_line(&luma, &mut hb[t * w..(t + 1) * w], &k);
+                if t >= r && t < r + rows {
+                    center[(t - r) * w..(t - r + 1) * w].copy_from_slice(&luma);
+                }
+            }
+            let mut acc = vec![0f32; w];
+            for row in 0..rows {
+                acc.iter_mut().for_each(|v| *v = 0.0);
+                for (j, kv) in k.iter().enumerate() {
+                    for (a, b) in acc.iter_mut().zip(&hb[(row + j) * w..(row + j + 1) * w]) {
+                        *a += b * kv;
+                    }
+                }
+                let out = &mut dst[row * w * 3..(row + 1) * w * 3];
+                for ((p, l), b) in out
+                    .chunks_exact_mut(3)
+                    .zip(&center[row * w..(row + 1) * w])
+                    .zip(&acc)
+                {
+                    let d = l - b;
+                    if d.abs() <= THRESHOLD {
+                        continue;
+                    }
+                    let add = amount * (d - THRESHOLD * d.signum());
+                    for c in p.iter_mut() {
+                        *c = (*c as f32 + add + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        });
 }
 
-fn gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let r = (sigma * 3.0).ceil().max(1.0) as isize;
-    let mut k: Vec<f32> = (-r..=r)
-        .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+    let r = (sigma * 3.0).ceil().max(1.0) as usize;
+    let mut k: Vec<f32> = (0..=2 * r)
+        .map(|i| {
+            let d = i as f32 - r as f32;
+            (-(d * d) / (2.0 * sigma * sigma)).exp()
+        })
         .collect();
     let sum: f32 = k.iter().sum();
     k.iter_mut().for_each(|v| *v /= sum);
-    let mut tmp = vec![0f32; src.len()];
-    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let line = &src[y * w..(y + 1) * w];
-        for (x, out) in row.iter_mut().enumerate() {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let xx = (x as isize + j as isize - r).clamp(0, w as isize - 1) as usize;
-                acc += line[xx] * kv;
-            }
-            *out = acc;
-        }
-    });
-    let mut out = vec![0f32; src.len()];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let yy = (y as isize + j as isize - r).clamp(0, h as isize - 1) as usize;
-                acc += tmp[yy * w + x] * kv;
-            }
-            *o = acc;
-        }
-    });
-    out
+    k
+}
+
+/// Desfoque de uma linha (bordas repetem o último pixel; o miolo roda sem testes).
+fn blur_line(line: &[f32], out: &mut [f32], k: &[f32]) {
+    let (w, r) = (line.len(), k.len() / 2);
+    let at = |x: isize| line[x.clamp(0, w as isize - 1) as usize];
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = if x >= r && x + r < w {
+            line[x - r..=x + r].iter().zip(k).map(|(a, b)| a * b).sum()
+        } else {
+            k.iter()
+                .enumerate()
+                .map(|(j, kv)| at(x as isize + j as isize - r as isize) * kv)
+                .sum()
+        };
+    }
 }
 
 /// Grava em temporário na pasta e renomeia sem sobrescrever.
@@ -1182,11 +1270,17 @@ pub struct RunOptions {
     pub skip_unchanged: bool,
 }
 
-/// Quantas fotos ao mesmo tempo cabem na memória. Estimativa por foto de 24 MP:
-/// ~0,8 GB em resolução total (16 bits + ponto flutuante + redimensionamento) e ~0,25 GB em
-/// meia resolução.
-pub fn parallelism(threads: usize, available_memory: u64, full_res: bool) -> usize {
-    let per = if full_res { 800u64 << 20 } else { 250u64 << 20 };
+/// Quantas fotos ao mesmo tempo cabem na memória (metade da memória livre). Estimativa
+/// de pico por foto de 24 MP:
+/// - RAW em resolução total ~0,8 GB (16 bits + ponto flutuante); em meia, ~0,25 GB;
+/// - JPEG pelo caminho rápido (8 bits): ~0,3 GB em resolução total, ~0,15 GB reduzido.
+pub fn parallelism(threads: usize, available_memory: u64, has_raw: bool, full_res: bool) -> usize {
+    let per: u64 = match (has_raw, full_res) {
+        (true, true) => 800,
+        (true, false) => 250,
+        (false, true) => 300,
+        (false, false) => 150,
+    } << 20;
     let by_mem = if available_memory == 0 {
         2
     } else {
@@ -1287,11 +1381,16 @@ pub fn run_export_job(
         skipped: count("skipped")?,
         current: None,
         status: "running".into(),
+        run_done: 0,
+        elapsed_ms: 0,
     };
+    let run_start = Instant::now();
+    let base_count = prog.done + prog.failed + prog.skipped;
     on_progress(&prog);
 
     let full_res = settings.resize.is_none();
-    let par = parallelism(opts.threads, opts.available_memory, full_res);
+    let has_raw = items.iter().any(|it| it.format.is_raw());
+    let par = parallelism(opts.threads, opts.available_memory, has_raw, full_res);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(par)
         .thread_name(|i| format!("pf-export-{i}"))
@@ -1300,7 +1399,9 @@ pub fn run_export_job(
     let mut taken = HashSet::new();
     let mark_ref = mark.as_ref().map(|m| (m, &wm_cfg));
 
-    for chunk in items.chunks(par) {
+    // Lotes de algumas fotos por thread: menos esperas pela foto mais lenta de cada lote,
+    // e pausar/cancelar continua respondendo em poucos segundos.
+    for chunk in items.chunks(par * 4) {
         if ctl.cancel.load(Ordering::Relaxed) {
             cat.set_job_status(job_id, "cancelled")?;
             prog.status = "cancelled".into();
@@ -1355,6 +1456,8 @@ pub fn run_export_job(
             work.push((it, unique_name(&dest, &stem, "jpg", &mut taken)));
         }
         prog.current = work.first().map(|(it, _)| it.file_name.clone());
+        prog.run_done = prog.done + prog.failed + prog.skipped - base_count;
+        prog.elapsed_ms = run_start.elapsed().as_millis() as u64;
         on_progress(&prog);
         let results: Vec<_> = pool.install(|| {
             work.par_iter()
@@ -1400,6 +1503,8 @@ pub fn run_export_job(
                 }
             }
         }
+        prog.run_done = prog.done + prog.failed + prog.skipped - base_count;
+        prog.elapsed_ms = run_start.elapsed().as_millis() as u64;
         on_progress(&prog);
     }
     let status = if prog.failed > 0 {
@@ -1410,6 +1515,8 @@ pub fn run_export_job(
     cat.set_job_status(job_id, status)?;
     prog.status = status.into();
     prog.current = None;
+    prog.run_done = prog.done + prog.failed + prog.skipped - base_count;
+    prog.elapsed_ms = run_start.elapsed().as_millis() as u64;
     on_progress(&prog);
     Ok(status.into())
 }

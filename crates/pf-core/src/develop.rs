@@ -198,6 +198,29 @@ pub fn decode_linear_ex(
             .ok_or_else(|| Error::Other("LibRaw: tamanho de imagem inconsistente".into()))?;
         Ok((img, SourceKind::Raw, full_long))
     } else {
+        // JPEG: decodificado já reduzido pelo libjpeg-turbo e, se ainda maior que o
+        // necessário, reduzido em 8 bits com SIMD antes de ir para o espaço linear.
+        if format == Format::Jpeg
+            && let Some(dec) = crate::jpeg::decode_file(path, need_long)?
+        {
+            let img = match need_long {
+                Some(n) if dec.image.width().max(dec.image.height()) > n => {
+                    let (w, h) = dec.image.dimensions();
+                    let s = n as f32 / w.max(h) as f32;
+                    let (tw, th) = (
+                        ((w as f32 * s).round() as u32).max(1),
+                        ((h as f32 * s).round() as u32).max(1),
+                    );
+                    crate::jpeg::resize_rgb8(&dec.image, tw, th, false)?
+                }
+                _ => dec.image,
+            };
+            let lut = srgb8_lut();
+            let data: Vec<f32> = img.as_raw().par_iter().map(|v| lut[*v as usize]).collect();
+            let lin = Rgb32FImage::from_raw(img.width(), img.height(), data)
+                .expect("tamanho consistente");
+            return Ok((lin, SourceKind::Raster, dec.full_long));
+        }
         // 8 bits → linear por tabela (24 MP: dezenas de ms em vez de centenas).
         let src = crate::previews::open_raster(path)?;
         let img = if matches!(
@@ -208,7 +231,7 @@ pub fn decode_linear_ex(
                 | image::DynamicImage::ImageLumaA8(_)
         ) {
             let rgb = src.to_rgb8();
-            let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+            let lut = srgb8_lut();
             let data: Vec<f32> = rgb.as_raw().par_iter().map(|v| lut[*v as usize]).collect();
             Rgb32FImage::from_raw(rgb.width(), rgb.height(), data).expect("tamanho consistente")
         } else {
@@ -220,6 +243,11 @@ pub fn decode_linear_ex(
         let full_long = img.width().max(img.height());
         Ok((img, SourceKind::Raster, full_long))
     }
+}
+
+fn srgb8_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|v| srgb_to_linear(v as f32 / 255.0)))
 }
 
 /// Reduz (nunca amplia) para o lado maior caber em `max_side`, em espaço linear.
@@ -240,6 +268,18 @@ impl WorkingImage {
             width: img.width(),
             height: img.height(),
             data: img.into_raw(),
+            kind,
+            scale: 1.0,
+        }
+    }
+
+    /// De RGB sRGB 8 bits para linear, por tabela.
+    pub fn from_rgb8(img: &RgbImage, kind: SourceKind) -> Self {
+        let lut = srgb8_lut();
+        WorkingImage {
+            width: img.width(),
+            height: img.height(),
+            data: img.as_raw().par_iter().map(|v| lut[*v as usize]).collect(),
             kind,
             scale: 1.0,
         }
@@ -360,7 +400,69 @@ pub fn render_with_base(
     base_contrast: f32,
 ) -> Rendered {
     let p = params.sanitized();
-    let raw = img.kind == SourceKind::Raw;
+    let px = pixel_fn(&p, img.kind == SourceKind::Raw, baseline, base_contrast);
+    let w = img.width as usize;
+    finish(img.width, img.height, img.scale, &p, |row0, dst| {
+        let src = &img.data[row0 * w * 3..row0 * w * 3 + dst.len()];
+        for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+            o.copy_from_slice(&px(i));
+        }
+    })
+}
+
+/// Revela uma imagem sRGB de 8 bits (JPEG) por uma tabela 3D: a revelação pixel a pixel
+/// é calculada exatamente numa grade de 65³ cores e interpolada (tetraedros) no resto.
+/// Mesmo resultado visual de [`render`] (diferença média de ~0,03 nível em 255 e máxima de 3,
+/// conferida nos testes) com uma fração do custo, o que importa na exportação em lote.
+pub fn render_rgb8(img: &RgbImage, scale: f32, params: &DevelopParams) -> Rendered {
+    let p = params.sanitized();
+    let lut = Lut3::build(&pixel_fn(&p, false, 0.0, 1.0));
+    let w = img.width() as usize;
+    let raw = img.as_raw();
+    finish(
+        img.width(),
+        img.height(),
+        scale.clamp(0.001, 1.0),
+        &p,
+        |row0, dst| {
+            let src = &raw[row0 * w * 3..row0 * w * 3 + dst.len()];
+            for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                o.copy_from_slice(&lut.apply(i[0], i[1], i[2]));
+            }
+        },
+    )
+}
+
+/// Como [`render_rgb8`], sem histograma (exportação). Sem ruído/nitidez de revelação,
+/// vai direto da tabela para 8 bits, sem buffer intermediário.
+pub fn render_rgb8_image(img: &RgbImage, scale: f32, params: &DevelopParams) -> RgbImage {
+    let p = params.sanitized();
+    if crate::detail::active(&p.sharpening, &p.noise) {
+        return render_rgb8(img, scale, &p).image;
+    }
+    let lut = Lut3::build(&pixel_fn(&p, false, 0.0, 1.0));
+    let w = img.width() as usize;
+    let mut out = vec![0u8; img.as_raw().len()];
+    out.par_chunks_mut(w * 3 * 16)
+        .zip(img.as_raw().par_chunks(w * 3 * 16))
+        .for_each(|(dst, src)| {
+            for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                let v = lut.apply(i[0], i[1], i[2]);
+                for c in 0..3 {
+                    o[c] = (v[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        });
+    RgbImage::from_raw(img.width(), img.height(), out).expect("tamanho consistente")
+}
+
+/// A revelação de um pixel: do linear até o valor codificado (0–1), com curva.
+fn pixel_fn(
+    p: &DevelopParams,
+    raw: bool,
+    baseline: f32,
+    base_contrast: f32,
+) -> impl Fn(&[f32]) -> [f32; 3] + Sync + use<> {
     // Balanço de branco relativo: multiplicadores por canal com luminância preservada.
     let kt = p.temp / 100.0;
     let kn = p.tint / 100.0;
@@ -373,16 +475,14 @@ pub fn render_with_base(
         && [p.contrast, p.highlights, p.shadows, p.whites, p.blacks]
             .iter()
             .all(|v| *v == 0.0);
-    let lut = tone_lut(&p, base_contrast);
+    let lut = tone_lut(p, base_contrast);
     let enc = encode_lut();
     let sat = 1.0 + p.saturation / 100.0;
     let vib = p.vibrance / 100.0;
     let color = PreparedColor::new(&p.hsl, &p.grading);
     let curve = PreparedCurve::new(&p.curve);
-    let spatial = crate::detail::active(&p.sharpening, &p.noise);
 
-    // Pixel a pixel: do linear até o valor codificado (0–1), com curva.
-    let pixel = |i: &[f32]| -> [f32; 3] {
+    move |i: &[f32]| -> [f32; 3] {
         let (mut r, mut g, mut b) = (i[0] * mr, i[1] * mg, i[2] * mb);
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         if !identity_tone {
@@ -415,10 +515,20 @@ pub fn render_with_base(
             (er, eg, eb) = c.apply(er, eg, eb);
         }
         [er, eg, eb]
-    };
+    }
+}
 
-    let w = img.width as usize;
-    let h = img.height as usize;
+/// Etapa comum: preenche os valores codificados (em blocos de linhas, em paralelo),
+/// aplica ruído/nitidez se ligados, quantiza em 8 bits e monta o histograma.
+fn finish(
+    width: u32,
+    height: u32,
+    scale: f32,
+    p: &DevelopParams,
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+) -> Rendered {
+    let w = width as usize;
+    let h = height as usize;
     let mut out = vec![0u8; w * h * 3];
     const ROWS: usize = 16;
     let quantize = |dst: &mut [u8], v: &[f32], hist: &mut [u32]| {
@@ -434,17 +544,13 @@ pub fn render_with_base(
         a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
         a
     };
-    let histogram = if spatial {
+    let histogram = if crate::detail::active(&p.sharpening, &p.noise) {
         let mut enc_img = vec![0f32; w * h * 3];
         enc_img
             .par_chunks_mut(w * 3 * ROWS)
-            .zip(img.data.par_chunks(w * 3 * ROWS))
-            .for_each(|(dst, src)| {
-                for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                    o.copy_from_slice(&pixel(i));
-                }
-            });
-        crate::detail::apply(&mut enc_img, w, h, img.scale, &p.sharpening, &p.noise);
+            .enumerate()
+            .for_each(|(k, dst)| fill(k * ROWS, dst));
+        crate::detail::apply(&mut enc_img, w, h, scale, &p.sharpening, &p.noise);
         out.par_chunks_mut(w * 3 * ROWS)
             .zip(enc_img.par_chunks(w * 3 * ROWS))
             .map(|(dst, src)| {
@@ -455,21 +561,102 @@ pub fn render_with_base(
             .reduce(|| vec![0u32; 768], reduce)
     } else {
         out.par_chunks_mut(w * 3 * ROWS)
-            .zip(img.data.par_chunks(w * 3 * ROWS))
-            .map(|(dst, src)| {
+            .enumerate()
+            .map(|(k, dst)| {
                 let mut hist = vec![0u32; 768];
-                let mut row = vec![0f32; src.len()];
-                for (o, i) in row.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                    o.copy_from_slice(&pixel(i));
-                }
+                let mut row = vec![0f32; dst.len()];
+                fill(k * ROWS, &mut row);
                 quantize(dst, &row, &mut hist);
                 hist
             })
             .reduce(|| vec![0u32; 768], reduce)
     };
     Rendered {
-        image: RgbImage::from_raw(img.width, img.height, out).expect("tamanho consistente"),
+        image: RgbImage::from_raw(width, height, out).expect("tamanho consistente"),
         histogram,
+    }
+}
+
+/// Tabela 3D sobre a entrada sRGB 8 bits, com interpolação tetraédrica.
+struct Lut3 {
+    /// Nós em ordem (b, g, r), 3 valores cada.
+    data: Vec<f32>,
+    /// Para cada byte de entrada: deslocamento do nó inferior (já multiplicado pelo passo
+    /// do eixo) e fração até o próximo nó. Um por eixo.
+    pos_r: [(u32, f32); 256],
+    pos_g: [(u32, f32); 256],
+    pos_b: [(u32, f32); 256],
+}
+
+const LUT3_N: usize = 65;
+const LUT3_DR: usize = 3;
+const LUT3_DG: usize = 3 * LUT3_N;
+const LUT3_DB: usize = 3 * LUT3_N * LUT3_N;
+
+impl Lut3 {
+    fn build(px: &(impl Fn(&[f32]) -> [f32; 3] + Sync)) -> Self {
+        let n = LUT3_N;
+        let lin: Vec<f32> = (0..n)
+            .map(|k| srgb_to_linear(k as f32 / (n - 1) as f32))
+            .collect();
+        let mut data = vec![0f32; n * n * n * 3];
+        data.par_chunks_mut(LUT3_DB)
+            .enumerate()
+            .for_each(|(b, plane)| {
+                for g in 0..n {
+                    for r in 0..n {
+                        let v = px(&[lin[r], lin[g], lin[b]]);
+                        let k = g * LUT3_DG + r * LUT3_DR;
+                        plane[k..k + 3].copy_from_slice(&v);
+                    }
+                }
+            });
+        let pos = |step: usize| -> [(u32, f32); 256] {
+            std::array::from_fn(|v| {
+                let x = v as f32 * (n - 1) as f32 / 255.0;
+                let i = (x.floor() as usize).min(n - 2);
+                ((i * step) as u32, x - i as f32)
+            })
+        };
+        Lut3 {
+            data,
+            pos_r: pos(LUT3_DR),
+            pos_g: pos(LUT3_DG),
+            pos_b: pos(LUT3_DB),
+        }
+    }
+
+    #[inline]
+    fn apply(&self, r: u8, g: u8, b: u8) -> [f32; 3] {
+        let (or, fr) = self.pos_r[r as usize];
+        let (og, fg) = self.pos_g[g as usize];
+        let (ob, fb) = self.pos_b[b as usize];
+        let base = (or + og + ob) as usize;
+        let (dr, dg, db) = (LUT3_DR, LUT3_DG, LUT3_DB);
+        // Tetraedro conforme a ordem das frações: (pesos, segundo e terceiro vértices).
+        let (w1, w2, w3, a, bb) = if fr >= fg {
+            if fg >= fb {
+                (fr, fg, fb, dr, dr + dg)
+            } else if fr >= fb {
+                (fr, fb, fg, dr, dr + db)
+            } else {
+                (fb, fr, fg, db, dr + db)
+            }
+        } else if fb >= fg {
+            (fb, fg, fr, db, dg + db)
+        } else if fb >= fr {
+            (fg, fb, fr, dg, dg + db)
+        } else {
+            (fg, fr, fb, dg, dr + dg)
+        };
+        let d = &self.data[base..base + dr + dg + db + 3];
+        let c0 = &d[0..3];
+        let ca = &d[a..a + 3];
+        let cb = &d[bb..bb + 3];
+        let c1 = &d[dr + dg + db..dr + dg + db + 3];
+        std::array::from_fn(|k| {
+            c0[k] + w1 * (ca[k] - c0[k]) + w2 * (cb[k] - ca[k]) + w3 * (c1[k] - cb[k])
+        })
     }
 }
 
@@ -576,11 +763,7 @@ impl FullSource {
 
 /// Codifica a revelação em JPEG (para exibir na interface).
 pub fn to_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(img.len() / 6);
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
-    img.write_with_encoder(enc)
-        .map_err(|e| Error::Other(e.to_string()))?;
-    Ok(buf)
+    crate::jpeg::encode(img, quality, 72)
 }
 
 /// Grava as prévias de uma foto a partir da revelação e registra no catálogo.
@@ -609,6 +792,26 @@ pub fn store_edited_previews(
 /// Refaz as prévias das fotos editadas (ex.: depois de aplicar um preset a várias fotos).
 /// Decodificação e revelação em paralelo; gravação no catálogo em sequência.
 /// Devolve os erros por arquivo.
+/// Revelação no tamanho da prévia (2048 px). JPEG vai pelo caminho rápido: decodificação
+/// reduzida + tabela 3D; os demais formatos, pela revelação normal.
+pub fn render_preview(path: &Path, format: Format, params: &DevelopParams) -> Result<RgbImage> {
+    if format == Format::Jpeg
+        && let Some(dec) = crate::jpeg::decode_file(path, Some(WORKING_SIDE))?
+    {
+        let (w, h) = dec.image.dimensions();
+        let s = (WORKING_SIDE as f32 / w.max(h) as f32).min(1.0);
+        let (tw, th) = (
+            ((w as f32 * s).round() as u32).max(1),
+            ((h as f32 * s).round() as u32).max(1),
+        );
+        let img = crate::jpeg::resize_rgb8(&dec.image, tw, th, false)?;
+        let scale = tw.max(th) as f32 / dec.full_long.max(1) as f32;
+        return Ok(render_rgb8_image(&img, scale, params));
+    }
+    let w = load_working(path, format, Some(WORKING_SIDE))?;
+    Ok(render(&w, params).image)
+}
+
 pub fn rerender_previews(
     cat: &crate::Catalog,
     photo_ids: &[String],
@@ -636,8 +839,7 @@ pub fn rerender_previews(
         let rendered: Vec<_> = pool.install(|| {
             jobs.par_iter()
                 .map(|(src, edit)| {
-                    load_working(&src.path, src.format, Some(WORKING_SIDE))
-                        .map(|w| render(&w, &edit.params).image)
+                    render_preview(&src.path, src.format, &edit.params)
                         .map_err(|e| (src.path.display().to_string(), e.to_string()))
                 })
                 .collect()
@@ -782,6 +984,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(full.render_region(&p2, 0, 0, 20, 10).dimensions(), (20, 10));
+    }
+
+    #[test]
+    fn lut3_render_matches_exact_render() {
+        // Imagem com todas as cores relevantes: gradientes, tons de pele, saturadas, cinzas.
+        let img = RgbImage::from_fn(256, 192, |x, y| {
+            let h = (x * 7 + y * 13) as u8;
+            image::Rgb([x as u8, (y * 4 / 3) as u8, h.wrapping_mul(3) ^ (x as u8)])
+        });
+        let mut p = DevelopParams {
+            exposure: 0.4,
+            contrast: 25.0,
+            highlights: -40.0,
+            shadows: 30.0,
+            whites: 10.0,
+            blacks: -15.0,
+            vibrance: 20.0,
+            saturation: -10.0,
+            temp: 12.0,
+            tint: -6.0,
+            ..Default::default()
+        };
+        p.curve.rgb = vec![[0.0, 0.05], [0.3, 0.25], [0.7, 0.78], [1.0, 0.97]];
+        p.curve.b = vec![[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]];
+        p.hsl.hue[1] = -15.0;
+        p.hsl.sat[5] = -40.0;
+        p.hsl.lum[2] = 25.0;
+        p.grading.shadows.hue = 210.0;
+        p.grading.shadows.sat = 25.0;
+        p.grading.highlights.hue = 40.0;
+        p.grading.highlights.sat = 20.0;
+        let exact = render(&WorkingImage::from_rgb8(&img, SourceKind::Raster), &p).image;
+        let fast = render_rgb8(&img, 1.0, &p).image;
+        let diffs: Vec<i32> = exact
+            .as_raw()
+            .iter()
+            .zip(fast.as_raw())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .collect();
+        let max = *diffs.iter().max().unwrap();
+        let mean = diffs.iter().sum::<i32>() as f64 / diffs.len() as f64;
+        let over1 = diffs.iter().filter(|d| **d > 1).count() as f64 / diffs.len() as f64;
+        assert!(
+            max <= 3 && mean < 0.1 && over1 < 0.01,
+            "máx {max}, média {mean:.3}, >1 nível {:.2}%",
+            over1 * 100.0
+        );
     }
 
     #[test]

@@ -219,7 +219,9 @@ pub fn ensure_worker(app: &AppHandle) {
                     };
                     let mem = pf_core::hardware::detect().available_memory_bytes;
                     let opts = RunOptions {
-                        threads: state.hardware.suggested_render_threads,
+                        // Exportação usa todos os threads lógicos (no Ryzen 5 5600G, 12):
+                        // cada foto é independente; a memória limita o resto.
+                        threads: state.hardware.logical_cores.max(1),
                         available_memory: mem,
                         skip_unchanged: skip,
                     };

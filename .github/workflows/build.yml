@@ -22,6 +22,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # libjpeg-turbo (JPEG rápido) é compilado junto, com as rotinas SIMD em assembly.
+      - name: Instalar NASM
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -qq && sudo apt-get install -y -qq nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
+          esac
       # Duas amostras CC0 reais da Canon EOS 250D (SL3) do raw.pixls.us: RAW e C-RAW.
       - name: Baixar amostras CR3
         shell: bash
@@ -64,6 +73,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # libjpeg-turbo (JPEG rápido) é compilado junto, com as rotinas SIMD em assembly.
+      - name: Instalar NASM
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -qq && sudo apt-get install -y -qq nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
+          esac
       - run: npm ci
       - run: npx tauri build --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4

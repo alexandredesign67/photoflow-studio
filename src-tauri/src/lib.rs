@@ -12,7 +12,11 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // No macOS o menu do app fica no topo da tela; o padrão do Tauri é em inglês.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu_pt_br);
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -80,4 +84,54 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o PhotoFlow Studio");
+}
+
+/// Menu do app em português (macOS). Compilado em todas as plataformas para ser conferido,
+/// usado só no macOS (no Windows e no Linux não há barra de menus).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn menu_pt_br<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    let app_menu = Submenu::with_items(
+        app,
+        "PhotoFlow Studio",
+        true,
+        &[
+            &P::about(app, Some("Sobre o PhotoFlow Studio"), None)?,
+            &P::separator(app)?,
+            &P::services(app, Some("Serviços"))?,
+            &P::separator(app)?,
+            &P::hide(app, Some("Ocultar PhotoFlow Studio"))?,
+            &P::hide_others(app, Some("Ocultar outros"))?,
+            &P::show_all(app, Some("Mostrar tudo"))?,
+            &P::separator(app)?,
+            &P::quit(app, Some("Sair do PhotoFlow Studio"))?,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        app,
+        "Editar",
+        true,
+        &[
+            &P::undo(app, Some("Desfazer"))?,
+            &P::redo(app, Some("Refazer"))?,
+            &P::separator(app)?,
+            &P::cut(app, Some("Recortar"))?,
+            &P::copy(app, Some("Copiar"))?,
+            &P::paste(app, Some("Colar"))?,
+            &P::select_all(app, Some("Selecionar tudo"))?,
+        ],
+    )?;
+    let window = Submenu::with_items(
+        app,
+        "Janela",
+        true,
+        &[
+            &P::minimize(app, Some("Minimizar"))?,
+            &P::maximize(app, Some("Zoom"))?,
+            &P::fullscreen(app, Some("Tela cheia"))?,
+            &P::separator(app)?,
+            &P::close_window(app, Some("Fechar janela"))?,
+        ],
+    )?;
+    Menu::with_items(app, &[&app_menu, &edit, &window])
 }

@@ -28,7 +28,7 @@ export function Dashboard({ revision, onImport, onGo }: { revision: number; onIm
     <div className="h-full overflow-auto p-6">
       <div className="mx-auto max-w-6xl">
         <div className="mb-5 flex items-center justify-between">
-          <h1 className="text-[17px] font-semibold">Dashboard</h1>
+          <h1 className="text-[17px] font-semibold">Início</h1>
           <Button variant="primary" onClick={onImport}>
             <Download size={14} /> Importar
           </Button>

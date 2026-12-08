@@ -267,7 +267,8 @@ pub fn apply_edit(
     let Some(path) = state.catalog_path() else {
         return Ok(n);
     };
-    let threads = state.hardware.suggested_render_threads;
+    // Prévias em lote (sincronizar/aplicar preset): todos os threads lógicos.
+    let threads = state.hardware.logical_cores.max(1);
     let _ = std::thread::Builder::new()
         .name("pf-develop-batch".into())
         .spawn(move || {

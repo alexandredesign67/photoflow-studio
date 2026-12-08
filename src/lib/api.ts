@@ -131,7 +131,11 @@ export type ExportJob = {
   id: string; profile_name: string; dest_path: string; status: "queued" | "running" | "paused" | "completed" | "failed" | "cancelled" | "interrupted";
   total: number; done: number; failed: number; skipped: number; created_at: string; started_at: string | null; finished_at: string | null;
 };
-export type ExportProgress = { job_id: string; total: number; done: number; failed: number; skipped: number; current: string | null; status: string };
+export type ExportProgress = {
+  job_id: string; total: number; done: number; failed: number; skipped: number; current: string | null; status: string;
+  /** Concluídas desde que o trabalho começou/foi retomado, e o tempo gasto nisso. */
+  run_done: number; elapsed_ms: number;
+};
 
 export type ImportSession = {
   id: string;

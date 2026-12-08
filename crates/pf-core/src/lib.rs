@@ -12,6 +12,7 @@ pub mod export;
 pub mod formats;
 pub mod hardware;
 pub mod import;
+pub mod jpeg;
 pub mod metadata;
 pub mod paths;
 pub mod presets_io;

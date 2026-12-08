@@ -29,7 +29,7 @@ export function HardwareMonitor() {
   return (
     <div className="h-full overflow-auto p-6">
       <div className="mx-auto max-w-6xl">
-        <h1 className="mb-1 text-[17px] font-semibold">Hardware Monitor</h1>
+        <h1 className="mb-1 text-[17px] font-semibold">Monitor do sistema</h1>
         <p className="mb-5 text-[12px] text-ink-3">Leitura ao vivo do sistema (atualizada a cada segundo). GPU, temperatura e uso de disco entram com a aceleração por hardware na Fase 6.</p>
 
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -62,11 +62,12 @@ export function HardwareMonitor() {
             <dl className="space-y-1.5 text-[12px]">
               <div className="flex justify-between"><dt className="text-ink-3">Núcleos físicos / lógicos</dt><dd className="tnum">{hw.physicalCores} / {hw.logicalCores}</dd></div>
               <div className="flex justify-between"><dt className="text-ink-3">Threads de importação</dt><dd className="tnum">{hw.suggestedImportThreads}</dd></div>
-              <div className="flex justify-between"><dt className="text-ink-3">Threads de renderização (planejado)</dt><dd className="tnum">{hw.suggestedRenderThreads}</dd></div>
+              <div className="flex justify-between"><dt className="text-ink-3">Threads de exportação e de presets em lote</dt><dd className="tnum">{hw.logicalCores}</dd></div>
+              <div className="flex justify-between"><dt className="text-ink-3">Threads da revelação ao vivo</dt><dd className="tnum">{hw.suggestedRenderThreads}</dd></div>
             </dl>
             <p className="mt-3 text-[11px] text-ink-3">
-              Importação: núcleos físicos + 1, deixando um núcleo lógico livre para a interface. Renderização: limitada também pela memória (≈1,5 GB por imagem RAW de 24 MP em processamento).
-              Valores serão calibrados com benchmarks reais.
+              Importação: núcleos físicos + 1, deixando um núcleo lógico livre para a interface. Exportação e presets em lote usam todos os threads lógicos, limitados pela memória livre
+              (JPEG reduzido ≈0,15 GB por foto em processamento; RAW em resolução total ≈0,8 GB).
             </p>
           </section>
         </div>

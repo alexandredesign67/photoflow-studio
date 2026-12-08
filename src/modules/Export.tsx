@@ -425,7 +425,8 @@ export function Export({ revision }: { revision: number }) {
               </div>
               <div className="tnum mt-1 text-[11px] text-ink-3">
                 {fmtInt(done)} de {fmtInt(j.total)}{j.skipped ? ` · ${fmtInt(running && lp ? lp.skipped : j.skipped)} já existiam` : ""}{failed ? ` · ${fmtInt(failed)} com erro` : ""}
-                {running && lp?.current ? <div className="truncate">{lp.current}</div> : null}
+                {running && lp ? <Speed p={lp} /> : null}
+                {!running && j.status === "completed" ? <Duration job={j} /> : null}
               </div>
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {running ? <Button variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => act(() => api.pauseExport(j.id))}><Pause size={11} />Pausar</Button> : null}
@@ -464,4 +465,37 @@ function describe(s: ExportSettings) {
   const sharp = s.sharpen ? ` · nitidez ${TARGET_LABEL[s.sharpen.target].toLowerCase()}` : "";
   const limit = s.max_kb ? ` · até ${s.max_kb} K` : "";
   return `JPEG ${s.quality} · ${size}${sharp}${limit}${s.watermark ? " · marca d'água" : ""}`;
+}
+
+/** Velocidade medida desta execução e tempo estimado para terminar. */
+function Speed({ p }: { p: ExportProgress }) {
+  if (p.run_done < 1 || p.elapsed_ms < 500) return <div className="truncate">{p.current ?? "Começando…"}</div>;
+  const rate = p.run_done / (p.elapsed_ms / 1000);
+  const left = Math.max(0, p.total - p.done - p.skipped - p.failed);
+  return (
+    <div>
+      {rate.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} fotos/s · faltam {fmtDuration(left / rate)}
+    </div>
+  );
+}
+
+/** Tempo total e velocidade média de um trabalho concluído. */
+function Duration({ job }: { job: ExportJob }) {
+  if (!job.started_at || !job.finished_at) return null;
+  const secs = (new Date(job.finished_at).getTime() - new Date(job.started_at).getTime()) / 1000;
+  const n = job.done + job.failed;
+  if (!(secs > 0) || n === 0) return null;
+  return (
+    <div>
+      Concluído em {fmtDuration(secs)} · {(n / secs).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} fotos/s
+    </div>
+  );
+}
+
+function fmtDuration(secs: number): string {
+  if (!isFinite(secs)) return "—";
+  const s = Math.round(secs);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  return `${m} min ${String(s % 60).padStart(2, "0")} s`;
 }
