@@ -79,6 +79,15 @@ export type DevelopParams = {
 export type DevelopOpen = { params: DevelopParams; version: number | null; width: number; height: number; fullWidth: number; fullHeight: number; isRaw: boolean };
 export type EditRow = { version: number; params: DevelopParams; label: string; created_at: string };
 export type PresetRow = { id: string; name: string; group_name: string; params: DevelopParams; created_at: string };
+export type PresetImportResult = {
+  file: string;
+  ok: boolean;
+  name: string;
+  group: string;
+  source: string;
+  ignored: string[];
+  error: string | null;
+};
 
 export type PreviewProgress = { total: number; done: number; errors: number };
 export type PreviewReport = { generated: number; errors: [string, string][]; durationMs: number; cancelled: boolean };
@@ -204,6 +213,8 @@ export const api = {
   presets: () => invoke<PresetRow[]>("list_presets"),
   createPreset: (name: string, group: string, params: DevelopParams) => invoke<PresetRow>("create_preset", { name, group, params }),
   deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+  importPresets: (paths: string[]) => invoke<PresetImportResult[]>("import_presets", { paths }),
+  exportPreset: (id: string, path: string) => invoke<void>("export_preset", { id, path }),
   applyEdit: (photoIds: string[], params: DevelopParams, label: string) => invoke<number>("apply_edit", { photoIds, params, label }),
   exportProfiles: () => invoke<ExportProfile[]>("export_profiles"),
   saveExportProfile: (id: string | null, name: string, settings: ExportSettings) => invoke<string>("save_export_profile", { id, name, settings }),

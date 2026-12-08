@@ -14,6 +14,7 @@ pub mod hardware;
 pub mod import;
 pub mod metadata;
 pub mod paths;
+pub mod presets_io;
 pub mod previews;
 pub mod raw;
 

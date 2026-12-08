@@ -223,6 +223,31 @@ pub fn delete_preset(state: State<AppState>, id: String) -> CmdResult<()> {
     with_catalog(&state, |c| c.delete_preset(&id))
 }
 
+/// Importa presets do Lightroom (.xmp, .lrtemplate) ou do PhotoFlow (.pfpreset).
+#[tauri::command]
+pub async fn import_presets(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> CmdResult<Vec<pf_core::presets_io::PresetImportResult>> {
+    let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        with_catalog(&state, |c| {
+            pf_core::presets_io::import_into_catalog(c, &paths)
+        })
+    })
+    .await
+    .map_err(|e| CmdError::Msg(e.to_string()))?
+}
+
+/// Grava um preset como arquivo .pfpreset (para levar a outro computador).
+#[tauri::command]
+pub fn export_preset(state: State<AppState>, id: String, path: String) -> CmdResult<()> {
+    with_catalog(&state, |c| {
+        pf_core::presets_io::export_from_catalog(c, &id, std::path::Path::new(&path))
+    })
+}
+
 /// Aplica os mesmos ajustes a várias fotos (preset ou "colar ajustes"). As prévias são
 /// refeitas em segundo plano; o progresso usa os eventos de prévias da interface.
 #[tauri::command]

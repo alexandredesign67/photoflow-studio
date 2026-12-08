@@ -58,6 +58,8 @@ pub fn run() {
             develop::list_presets,
             develop::create_preset,
             develop::delete_preset,
+            develop::import_presets,
+            develop::export_preset,
             develop::apply_edit,
             export::export_profiles,
             export::save_export_profile,

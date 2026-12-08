@@ -189,7 +189,7 @@ Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoo
 
 **Prévias:** ao gravar, miniatura e prévia padrão são refeitas a partir da revelação, com nome por versão (`…-t-v3.jpg`), e as antigas apagadas. Library, Culling e a tira passam a mostrar a foto editada.
 
-**Interface:** controles com antes/depois (`\`), desfazer (Ctrl+Z, um passo por gesto), copiar/colar ajustes (Ctrl+Shift+C/V), duplo clique zera um controle, histórico de versões, presets (criar a partir da foto atual, aplicar, excluir) e "Sincronizar com a tira" (mesmos ajustes para as fotos do filtro, prévias refeitas em segundo plano). Gravação automática 0,7 s depois do último ajuste e ao trocar de foto.
+**Interface:** controles com antes/depois (`\`), desfazer (Ctrl+Z, um passo por gesto), copiar/colar ajustes (Ctrl+Shift+C/V), duplo clique zera um controle, histórico de versões, presets (criar a partir da foto atual, aplicar, excluir, importar do Lightroom, exportar) e "Sincronizar com a tira" (mesmos ajustes para as fotos do filtro, prévias refeitas em segundo plano). Gravação automática 0,7 s depois do último ajuste e ao trocar de foto.
 
 **Medido** (Xeon 4 núcleos do ambiente de desenvolvimento, build release, CR3 da SL3):
 
@@ -225,6 +225,16 @@ Nitidez e ruído têm raios definidos na **resolução total**: na tela reduzida
 | Foto inteira em 100% com tudo (exportação) | ~2,4 s |
 
 O que pesa é a redução de ruído (~130 ms em 2048 px) e o HSL (~60 ms). Ainda não medido no Ryzen 5 5600G (6 núcleos/12 threads).
+
+**Importar e exportar presets** (`pf-core/src/presets_io.rs`), botões no painel Presets do Develop:
+
+| Formato | O que acontece |
+|---|---|
+| Lightroom / Camera Raw `.xmp` (processo 2012+) | Lido com `roxmltree` (sem DTD). Convertidos: exposição, contraste, realces, sombras, brancos, pretos, vibração, saturação, temperatura/matiz incrementais (os do JPEG), curva de pontos (geral e R/G/B), HSL das 8 cores, correção de cores e divisão de tons, nitidez e redução de ruído. P&B vira saturação −100 |
+| Lightroom antigo `.lrtemplate` | Tabela Lua lida por um analisador próprio e limitado (só dados, nada é executado); mesma conversão |
+| PhotoFlow `.pfpreset` | JSON com os ajustes exatos; exportação com escrita atômica |
+
+O motor é outro, então um preset do Lightroom fica **parecido, não idêntico**. O que o PhotoFlow não tem (claridade, textura, desembaçar, vinheta, granulação, calibração, perfis de câmera/criativos, lente, recorte, máscaras, curva paramétrica, balanço em Kelvin do RAW) aparece no relatório da importação, por preset; nada é descartado em silêncio. Um arquivo inválido não impede os outros; nome repetido no mesmo grupo ganha " (2)". Os arquivos de origem só são lidos. Presets aparecem agrupados pelo grupo do Lightroom.
 
 Ainda **não** existe: recorte/endireitar, correção de lente, máscaras locais e "Refinar saturação" da curva. O zoom do Culling continua sendo a prévia de 2048 px.
 

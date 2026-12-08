@@ -21,5 +21,6 @@ imagesize = "0.15"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "rayon"] }
+roxmltree = "0.20"
 
 [dev-dependencies]

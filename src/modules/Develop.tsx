@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { ClipboardCopy, ClipboardPaste, Plus, RotateCcw, Trash2, Undo2 } from "lucide-react";
-import { api, errMsg, type DevelopParams, type EditRow, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow, type PresetRow } from "../lib/api";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { ClipboardCopy, ClipboardPaste, FileDown, FileUp, Plus, RotateCcw, Trash2, Undo2, X } from "lucide-react";
+import {
+  api, errMsg, type DevelopParams, type EditRow, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow, type PresetImportResult, type PresetRow,
+} from "../lib/api";
 import { Button, PanelTitle, cx, inputSmCls } from "../components/ui";
 import { basename, fmtInt } from "../lib/format";
 import { Badges } from "./Culling";
@@ -200,6 +203,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   const [presets, setPresets] = useState<PresetRow[]>([]);
   const [clip, setClip] = useState<DevelopParams | null>(null);
   const [newPreset, setNewPreset] = useState<string | null>(null);
+  const [importReport, setImportReport] = useState<PresetImportResult[] | null>(null);
   const [syncAsk, setSyncAsk] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const stripRef = useRef<HTMLDivElement>(null);
@@ -415,9 +419,36 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
     if (newPreset == null) return;
     try {
       const p = await api.createPreset(newPreset, "", params);
-      setPresets((list) => [...list, p].sort((a, b) => a.name.localeCompare(b.name)));
+      setPresets((list) => [...list, p].sort((a, b) => a.group_name.localeCompare(b.group_name) || a.name.localeCompare(b.name)));
       setNewPreset(null);
       setNotice(`Preset “${p.name}” criado`);
+    } catch (e) { setError(errMsg(e)); }
+  };
+  const importPresets = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        title: "Importar presets",
+        filters: [{ name: "Presets (Lightroom, PhotoFlow)", extensions: ["xmp", "lrtemplate", "pfpreset"] }],
+      });
+      const paths = picked == null ? [] : Array.isArray(picked) ? picked : [picked];
+      if (paths.length === 0) return;
+      const report = await api.importPresets(paths);
+      setPresets(await api.presets());
+      setImportReport(report);
+    } catch (e) { setError(errMsg(e)); }
+  };
+  const exportPreset = async (p: PresetRow) => {
+    try {
+      const safe = p.name.replace(/[\\/:*?"<>|]+/g, "-").trim() || "preset";
+      const path = await saveDialog({
+        title: "Exportar preset",
+        defaultPath: `${safe}.pfpreset`,
+        filters: [{ name: "Preset do PhotoFlow", extensions: ["pfpreset"] }],
+      });
+      if (!path) return;
+      await api.exportPreset(p.id, path.toLowerCase().endsWith(".pfpreset") ? path : `${path}.pfpreset`);
+      setNotice(`Preset “${p.name}” exportado`);
     } catch (e) { setError(errMsg(e)); }
   };
   const removePreset = async (p: PresetRow) => {
@@ -440,10 +471,16 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
       {/* Esquerda: presets e histórico */}
       <aside className="flex w-60 shrink-0 flex-col overflow-hidden border-r border-edge bg-panel">
         <PanelTitle action={
-          <button className="rounded p-0.5 text-ink-3 hover:bg-panel-3 hover:text-ink" title="Novo preset com os ajustes atuais" aria-label="Novo preset" onClick={() => setNewPreset("")} disabled={!opened}>
-            <Plus size={14} />
-          </button>
+          <span className="flex items-center gap-0.5">
+            <button className="rounded p-0.5 text-ink-3 hover:bg-panel-3 hover:text-ink" title="Importar presets do Lightroom (.xmp, .lrtemplate) ou do PhotoFlow (.pfpreset)" aria-label="Importar presets" onClick={importPresets}>
+              <FileDown size={14} />
+            </button>
+            <button className="rounded p-0.5 text-ink-3 hover:bg-panel-3 hover:text-ink" title="Novo preset com os ajustes atuais" aria-label="Novo preset" onClick={() => setNewPreset("")} disabled={!opened}>
+              <Plus size={14} />
+            </button>
+          </span>
         }>Presets</PanelTitle>
+        {importReport ? <ImportReport report={importReport} onClose={() => setImportReport(null)} /> : null}
         {newPreset != null ? (
           <form className="flex gap-1 px-2 pb-2" onSubmit={(e) => { e.preventDefault(); savePreset(); }}>
             <input autoFocus className={cx(inputSmCls, "min-w-0 flex-1")} placeholder="Nome do preset" value={newPreset} onChange={(e) => setNewPreset(e.target.value)}
@@ -452,15 +489,25 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
           </form>
         ) : null}
         <div className="max-h-[40%] min-h-16 overflow-auto pb-2">
-          {presets.length === 0 ? <p className="px-3 text-[11.5px] text-ink-3">Nenhum preset. Ajuste uma foto e clique em + para salvar.</p> : null}
-          {presets.map((p) => (
-            <div key={p.id} className="group mx-1.5 flex items-center rounded-md hover:bg-panel-2">
+          {presets.length === 0 ? (
+            <p className="px-3 text-[11.5px] text-ink-3">Nenhum preset. Ajuste uma foto e clique em + para salvar, ou importe os do Lightroom pelo botão ao lado.</p>
+          ) : null}
+          {presets.map((p, i) => (
+            <div key={p.id}>
+            {p.group_name && p.group_name !== presets[i - 1]?.group_name ? (
+              <div className="truncate px-3 pb-0.5 pt-1.5 text-[10.5px] font-medium uppercase tracking-wide text-ink-3">{p.group_name}</div>
+            ) : null}
+            <div className="group mx-1.5 flex items-center rounded-md hover:bg-panel-2">
               <button className="min-w-0 flex-1 truncate px-2 py-1 text-left text-[12.5px] text-ink-2 hover:text-ink" title={describe(p.params)} onClick={() => applyPreset(p)} disabled={!opened}>
                 {p.name}
+              </button>
+              <button className="invisible p-1 text-ink-3 group-hover:visible hover:text-ink" title="Exportar preset (.pfpreset)" aria-label={`Exportar preset ${p.name}`} onClick={() => exportPreset(p)}>
+                <FileUp size={12} />
               </button>
               <button className="invisible p-1 text-ink-3 group-hover:visible hover:text-bad" title="Excluir preset" aria-label={`Excluir preset ${p.name}`} onClick={() => removePreset(p)}>
                 <Trash2 size={12} />
               </button>
+            </div>
             </div>
           ))}
         </div>
@@ -676,6 +723,40 @@ function Histogram({ data }: { data: Uint32Array | null }) {
         <span title="Pixels em preto puro (média dos canais)">pretos {pct(clipped(0))}</span>
         <span title="Pixels em branco puro (média dos canais)">brancos {pct(clipped(255))}</span>
       </div>
+    </div>
+  );
+}
+
+/** O que foi importado e o que ficou de fora de cada preset (conversão aproximada). */
+function ImportReport({ report, onClose }: { report: PresetImportResult[]; onClose: () => void }) {
+  const ok = report.filter((r) => r.ok);
+  const fromLr = ok.some((r) => r.source === "Lightroom");
+  return (
+    <div className="mx-2 mb-2 max-h-56 overflow-auto rounded-md border border-edge bg-panel-2 p-2 text-[11.5px]">
+      <div className="mb-1 flex items-start gap-1">
+        <p className="flex-1 font-medium text-ink">
+          {ok.length === report.length ? `${fmtInt(ok.length)} preset${ok.length === 1 ? "" : "s"} importado${ok.length === 1 ? "" : "s"}`
+            : `${fmtInt(ok.length)} de ${fmtInt(report.length)} importados`}
+        </p>
+        <button className="rounded p-0.5 text-ink-3 hover:text-ink" aria-label="Fechar relatório" onClick={onClose}><X size={12} /></button>
+      </div>
+      {fromLr ? (
+        <p className="mb-1.5 text-ink-3">Do Lightroom o resultado fica parecido, não idêntico: o motor de revelação é outro. Confira numa foto antes de usar em lote.</p>
+      ) : null}
+      <ul className="space-y-1">
+        {report.map((r, i) => (
+          <li key={i}>
+            {r.ok ? (
+              <>
+                <span className="text-ink-2">{r.name}</span>
+                {r.ignored.length ? <span className="text-ink-3"> — sem: {r.ignored.join(", ")}</span> : null}
+              </>
+            ) : (
+              <span className="text-bad">{r.file}: {r.error}</span>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
