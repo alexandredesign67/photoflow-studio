@@ -17,12 +17,15 @@ use image::{Rgb32FImage, RgbImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::color::{ColorGrade, HslMix, PreparedColor, PreparedCurve, ToneCurve};
+use crate::detail::{NoiseReduction, Sharpening};
 use crate::error::{Error, Result};
 use crate::formats::Format;
 use crate::raw::{Demosaic, RawFile};
 
 /// Versão do formato dos parâmetros (gravada junto com cada edição).
-pub const PARAMS_VERSION: u32 = 1;
+/// 1: tom e cor básicos. 2: curva de tons, HSL, correção de cores, nitidez e ruído.
+pub const PARAMS_VERSION: u32 = 2;
 /// Lado maior da imagem de trabalho usada na edição interativa.
 pub const WORKING_SIDE: u32 = 2048;
 
@@ -52,6 +55,11 @@ pub struct DevelopParams {
     pub blacks: f32,
     pub vibrance: f32,
     pub saturation: f32,
+    pub curve: ToneCurve,
+    pub hsl: HslMix,
+    pub grading: ColorGrade,
+    pub sharpening: Sharpening,
+    pub noise: NoiseReduction,
 }
 
 impl Default for DevelopParams {
@@ -68,6 +76,11 @@ impl Default for DevelopParams {
             blacks: 0.0,
             vibrance: 0.0,
             saturation: 0.0,
+            curve: ToneCurve::default(),
+            hsl: HslMix::default(),
+            grading: ColorGrade::default(),
+            sharpening: Sharpening::default(),
+            noise: NoiseReduction::default(),
         }
     }
 }
@@ -94,6 +107,11 @@ impl DevelopParams {
             blacks: c(self.blacks, 100.0),
             vibrance: c(self.vibrance, 100.0),
             saturation: c(self.saturation, 100.0),
+            curve: self.curve.sanitized(),
+            hsl: self.hsl.sanitized(),
+            grading: self.grading.sanitized(),
+            sharpening: self.sharpening.sanitized(),
+            noise: self.noise.sanitized(),
         }
     }
 
@@ -131,22 +149,21 @@ pub struct WorkingImage {
     pub height: u32,
     pub data: Vec<f32>,
     pub kind: SourceKind,
+    /// Pixels desta imagem por pixel da resolução total (1 = 100%). Usado por nitidez e
+    /// redução de ruído, cujos raios são definidos na resolução total.
+    pub scale: f32,
 }
 
 /// Lê o original e prepara a imagem de trabalho com lado maior até `max_side`
 /// (`None` = resolução total, com demosaico AHD nos RAW).
 pub fn load_working(path: &Path, format: Format, max_side: Option<u32>) -> Result<WorkingImage> {
-    let (img, kind) = decode_linear(path, format, max_side)?;
+    let (img, kind, full_long) = decode_linear_ex(path, format, max_side)?;
     let img = match max_side {
         Some(m) => fit_linear(img, m, FilterType::Triangle),
         None => img,
     };
-    Ok(WorkingImage {
-        width: img.width(),
-        height: img.height(),
-        data: img.into_raw(),
-        kind,
-    })
+    let scale = img.width().max(img.height()) as f32 / full_long.max(1) as f32;
+    Ok(WorkingImage::from_linear(img, kind).with_scale(scale))
 }
 
 /// Decodifica o original em RGB linear. Em RAW, se a saída final precisa de no máximo
@@ -157,9 +174,19 @@ pub fn decode_linear(
     format: Format,
     need_long: Option<u32>,
 ) -> Result<(Rgb32FImage, SourceKind)> {
+    decode_linear_ex(path, format, need_long).map(|(i, k, _)| (i, k))
+}
+
+/// Como [`decode_linear`], devolvendo também o lado maior da resolução total do original.
+pub fn decode_linear_ex(
+    path: &Path,
+    format: Format,
+    need_long: Option<u32>,
+) -> Result<(Rgb32FImage, SourceKind, u32)> {
     if format.is_raw() {
         let mut raw = RawFile::open(path)?;
         let info = raw.info();
+        let full_long = info.width.max(info.height);
         let half = need_long.is_some_and(|m| m * 2 <= info.width.max(info.height));
         let rgb = raw.develop_linear(if half {
             Demosaic::HalfSize
@@ -169,11 +196,29 @@ pub fn decode_linear(
         let data: Vec<f32> = rgb.data.iter().map(|&v| v as f32 / 65535.0).collect();
         let img = Rgb32FImage::from_raw(rgb.width, rgb.height, data)
             .ok_or_else(|| Error::Other("LibRaw: tamanho de imagem inconsistente".into()))?;
-        Ok((img, SourceKind::Raw))
+        Ok((img, SourceKind::Raw, full_long))
     } else {
-        let mut img = crate::previews::open_raster(path)?.to_rgb32f();
-        img.pixels_mut().for_each(|p| p.0 = p.0.map(srgb_to_linear));
-        Ok((img, SourceKind::Raster))
+        // 8 bits → linear por tabela (24 MP: dezenas de ms em vez de centenas).
+        let src = crate::previews::open_raster(path)?;
+        let img = if matches!(
+            src,
+            image::DynamicImage::ImageRgb8(_)
+                | image::DynamicImage::ImageLuma8(_)
+                | image::DynamicImage::ImageRgba8(_)
+                | image::DynamicImage::ImageLumaA8(_)
+        ) {
+            let rgb = src.to_rgb8();
+            let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+            let data: Vec<f32> = rgb.as_raw().par_iter().map(|v| lut[*v as usize]).collect();
+            Rgb32FImage::from_raw(rgb.width(), rgb.height(), data).expect("tamanho consistente")
+        } else {
+            let mut img = src.to_rgb32f();
+            img.par_pixels_mut()
+                .for_each(|p| p.0 = p.0.map(srgb_to_linear));
+            img
+        };
+        let full_long = img.width().max(img.height());
+        Ok((img, SourceKind::Raster, full_long))
     }
 }
 
@@ -196,7 +241,13 @@ impl WorkingImage {
             height: img.height(),
             data: img.into_raw(),
             kind,
+            scale: 1.0,
         }
+    }
+
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale.clamp(0.001, 1.0);
+        self
     }
 }
 
@@ -257,9 +308,9 @@ fn lut_gain(lut: &[f32], y: f32) -> f32 {
 
 const ENC_N: usize = 16384;
 
-fn encode_lut() -> Vec<u8> {
+fn encode_lut() -> Vec<f32> {
     (0..ENC_N)
-        .map(|i| (linear_to_srgb(i as f32 / (ENC_N - 1) as f32) * 255.0).round() as u8)
+        .map(|i| linear_to_srgb(i as f32 / (ENC_N - 1) as f32))
         .collect()
 }
 
@@ -326,60 +377,200 @@ pub fn render_with_base(
     let enc = encode_lut();
     let sat = 1.0 + p.saturation / 100.0;
     let vib = p.vibrance / 100.0;
+    let color = PreparedColor::new(&p.hsl, &p.grading);
+    let curve = PreparedCurve::new(&p.curve);
+    let spatial = crate::detail::active(&p.sharpening, &p.noise);
+
+    // Pixel a pixel: do linear até o valor codificado (0–1), com curva.
+    let pixel = |i: &[f32]| -> [f32; 3] {
+        let (mut r, mut g, mut b) = (i[0] * mr, i[1] * mg, i[2] * mb);
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if !identity_tone {
+            let k = lut_gain(&lut, y);
+            r *= k;
+            g *= k;
+            b *= k;
+        }
+        if sat != 1.0 || vib != 0.0 {
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let s = if mx > 1e-6 { (mx - mn) / mx } else { 0.0 };
+            let f = (sat * (1.0 + vib * (1.0 - s))).max(0.0);
+            r = (y + (r - y) * f).max(0.0);
+            g = (y + (g - y) * f).max(0.0);
+            b = (y + (b - y) * f).max(0.0);
+        }
+        if let Some(c) = &color {
+            (r, g, b) = c.apply(r, g, b);
+        }
+        if raw {
+            r = shoulder(r);
+            g = shoulder(g);
+            b = shoulder(b);
+        }
+        let e = |v: f32| enc[(v.clamp(0.0, 1.0) * (ENC_N - 1) as f32 + 0.5) as usize];
+        let (mut er, mut eg, mut eb) = (e(r), e(g), e(b));
+        if let Some(c) = &curve {
+            (er, eg, eb) = c.apply(er, eg, eb);
+        }
+        [er, eg, eb]
+    };
 
     let w = img.width as usize;
-    let mut out = vec![0u8; w * img.height as usize * 3];
+    let h = img.height as usize;
+    let mut out = vec![0u8; w * h * 3];
     const ROWS: usize = 16;
-    let histogram = out
-        .par_chunks_mut(w * 3 * ROWS)
-        .zip(img.data.par_chunks(w * 3 * ROWS))
-        .map(|(dst, src)| {
-            let mut hist = vec![0u32; 768];
-            for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                let (mut r, mut g, mut b) = (i[0] * mr, i[1] * mg, i[2] * mb);
-                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                if !identity_tone {
-                    let k = lut_gain(&lut, y);
-                    r *= k;
-                    g *= k;
-                    b *= k;
-                }
-                if sat != 1.0 || vib != 0.0 {
-                    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    let mx = r.max(g).max(b);
-                    let mn = r.min(g).min(b);
-                    let s = if mx > 1e-6 { (mx - mn) / mx } else { 0.0 };
-                    let f = (sat * (1.0 + vib * (1.0 - s))).max(0.0);
-                    r = (y + (r - y) * f).max(0.0);
-                    g = (y + (g - y) * f).max(0.0);
-                    b = (y + (b - y) * f).max(0.0);
-                }
-                if raw {
-                    r = shoulder(r);
-                    g = shoulder(g);
-                    b = shoulder(b);
-                }
-                let e = |v: f32| enc[(v.clamp(0.0, 1.0) * (ENC_N - 1) as f32 + 0.5) as usize];
-                let (er, eg, eb) = (e(r), e(g), e(b));
-                o[0] = er;
-                o[1] = eg;
-                o[2] = eb;
-                hist[er as usize] += 1;
-                hist[256 + eg as usize] += 1;
-                hist[512 + eb as usize] += 1;
+    let quantize = |dst: &mut [u8], v: &[f32], hist: &mut [u32]| {
+        for (o, px) in dst.chunks_exact_mut(3).zip(v.chunks_exact(3)) {
+            for c in 0..3 {
+                let q = (px[c].clamp(0.0, 1.0) * 255.0).round() as u8;
+                o[c] = q;
+                hist[256 * c + q as usize] += 1;
             }
-            hist
-        })
-        .reduce(
-            || vec![0u32; 768],
-            |mut a, b| {
-                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-                a
-            },
-        );
+        }
+    };
+    let reduce = |mut a: Vec<u32>, b: Vec<u32>| {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+        a
+    };
+    let histogram = if spatial {
+        let mut enc_img = vec![0f32; w * h * 3];
+        enc_img
+            .par_chunks_mut(w * 3 * ROWS)
+            .zip(img.data.par_chunks(w * 3 * ROWS))
+            .for_each(|(dst, src)| {
+                for (o, i) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                    o.copy_from_slice(&pixel(i));
+                }
+            });
+        crate::detail::apply(&mut enc_img, w, h, img.scale, &p.sharpening, &p.noise);
+        out.par_chunks_mut(w * 3 * ROWS)
+            .zip(enc_img.par_chunks(w * 3 * ROWS))
+            .map(|(dst, src)| {
+                let mut hist = vec![0u32; 768];
+                quantize(dst, src, &mut hist);
+                hist
+            })
+            .reduce(|| vec![0u32; 768], reduce)
+    } else {
+        out.par_chunks_mut(w * 3 * ROWS)
+            .zip(img.data.par_chunks(w * 3 * ROWS))
+            .map(|(dst, src)| {
+                let mut hist = vec![0u32; 768];
+                let mut row = vec![0f32; src.len()];
+                for (o, i) in row.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                    o.copy_from_slice(&pixel(i));
+                }
+                quantize(dst, &row, &mut hist);
+                hist
+            })
+            .reduce(|| vec![0u32; 768], reduce)
+    };
     Rendered {
         image: RgbImage::from_raw(img.width, img.height, out).expect("tamanho consistente"),
         histogram,
+    }
+}
+
+/// Original em resolução total mantido em memória para o zoom 1:1.
+/// JPEG/PNG/TIFF ficam em 8 bits codificados (24 MP ≈ 72 MB); RAW em 16 bits lineares
+/// (AHD, ≈ 144 MB). Só a região visível é convertida e revelada.
+pub struct FullSource {
+    pub width: u32,
+    pub height: u32,
+    pub kind: SourceKind,
+    data: FullData,
+}
+
+enum FullData {
+    Encoded8(Vec<u8>),
+    Linear16(Vec<u16>),
+}
+
+/// Margem lida em volta da região para os filtros de ruído e nitidez.
+const REGION_MARGIN: u32 = 40;
+
+impl FullSource {
+    pub fn load(path: &Path, format: Format) -> Result<Self> {
+        if format.is_raw() {
+            let rgb = RawFile::open(path)?.develop_linear(Demosaic::Ahd)?;
+            Ok(FullSource {
+                width: rgb.width,
+                height: rgb.height,
+                kind: SourceKind::Raw,
+                data: FullData::Linear16(rgb.data),
+            })
+        } else {
+            let img = crate::previews::open_raster(path)?.to_rgb8();
+            Ok(FullSource {
+                width: img.width(),
+                height: img.height(),
+                kind: SourceKind::Raster,
+                data: FullData::Encoded8(img.into_raw()),
+            })
+        }
+    }
+
+    /// Recorte (com borda replicada fora da imagem) convertido para a imagem de trabalho.
+    fn crop(&self, x0: i64, y0: i64, w: u32, h: u32) -> WorkingImage {
+        let lut8: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+        let mut data = vec![0f32; w as usize * h as usize * 3];
+        let (fw, fh) = (self.width as i64, self.height as i64);
+        data.par_chunks_mut(w as usize * 3)
+            .enumerate()
+            .for_each(|(row, out)| {
+                let sy = (y0 + row as i64).clamp(0, fh - 1) as usize;
+                for (col, o) in out.chunks_exact_mut(3).enumerate() {
+                    let sx = (x0 + col as i64).clamp(0, fw - 1) as usize;
+                    let k = (sy * self.width as usize + sx) * 3;
+                    for c in 0..3 {
+                        o[c] = match &self.data {
+                            FullData::Encoded8(d) => lut8[d[k + c] as usize],
+                            FullData::Linear16(d) => d[k + c] as f32 / 65535.0,
+                        };
+                    }
+                }
+            });
+        WorkingImage {
+            width: w,
+            height: h,
+            data,
+            kind: self.kind,
+            scale: 1.0,
+        }
+    }
+
+    /// Revela só a região (x, y, w, h) da foto em 100%. A região é limitada à imagem.
+    pub fn render_region(
+        &self,
+        params: &DevelopParams,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> RgbImage {
+        let x = x.min(self.width.saturating_sub(1));
+        let y = y.min(self.height.saturating_sub(1));
+        let w = w.clamp(1, self.width - x).min(4096);
+        let h = h.clamp(1, self.height - y).min(4096);
+        let m = if crate::detail::active(&params.sharpening, &params.noise) {
+            REGION_MARGIN
+        } else {
+            0
+        };
+        let work = self.crop(
+            x as i64 - m as i64,
+            y as i64 - m as i64,
+            w + 2 * m,
+            h + 2 * m,
+        );
+        let r = render(&work, params).image;
+        if m == 0 {
+            r
+        } else {
+            image::imageops::crop_imm(&r, m, m, w, h).to_image()
+        }
     }
 }
 
@@ -476,6 +667,7 @@ mod tests {
             height: 4,
             data: vec![v; 48],
             kind,
+            scale: 1.0,
         }
     }
 
@@ -550,6 +742,7 @@ mod tests {
             height: 1,
             data: vec![0.5, 0.1, 0.05],
             kind: SourceKind::Raster,
+            scale: 1.0,
         };
         let r = render(
             &img,
@@ -560,6 +753,35 @@ mod tests {
         );
         let px = r.image.as_raw();
         assert!(px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1);
+    }
+
+    #[test]
+    fn region_matches_full_render_without_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        RgbImage::from_fn(40, 30, |x, y| {
+            image::Rgb([(x * 6) as u8, (y * 8) as u8, 90])
+        })
+        .save(&path)
+        .unwrap();
+        let full = FullSource::load(&path, Format::Png).unwrap();
+        let p = DevelopParams {
+            exposure: 0.5,
+            ..Default::default()
+        };
+        let whole = render(&load_working(&path, Format::Png, None).unwrap(), &p).image;
+        let part = full.render_region(&p, 10, 5, 12, 8);
+        assert_eq!(part.dimensions(), (12, 8));
+        assert_eq!(part.get_pixel(3, 2), whole.get_pixel(13, 7));
+        // Com nitidez a região tem margem e mantém o tamanho pedido.
+        let p2 = DevelopParams {
+            sharpening: Sharpening {
+                amount: 80.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(full.render_region(&p2, 0, 0, 20, 10).dimensions(), (20, 10));
     }
 
     #[test]

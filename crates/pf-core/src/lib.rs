@@ -4,6 +4,8 @@
 //! de imagem vive aqui, para ser testado sem a UI e reutilizado por Windows e macOS.
 
 pub mod catalog;
+pub mod color;
+pub mod detail;
 pub mod develop;
 pub mod error;
 pub mod export;

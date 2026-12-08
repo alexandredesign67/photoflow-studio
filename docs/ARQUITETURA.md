@@ -200,7 +200,33 @@ Verificado no app real (tela virtual): marcar, estrelas, desfazer, comparar, zoo
 | Codificar JPEG para a tela | 50–80 ms |
 | Sincronizar 407 fotos (7 CR3 + 400 JPEG pequenos), app em dev | < 1 min |
 
-Ainda **não** existe: recorte/endireitar, curva de tons livre, HSL, nitidez, redução de ruído, correção de lente e máscaras. A revelação em resolução total é feita na exportação (Fase 5). O zoom do Culling continua sendo a prévia de 2048 px.
+**Fase 4b (segunda etapa do Develop)**, pensada primeiro para **JPEG** (o fluxo principal do fotógrafo; RAW é ocasional):
+
+| Recurso | Como funciona |
+|---|---|
+| Zoom 1:1 | Clique na foto ou tecla Z. O original em resolução total fica em memória (JPEG 24 MP ≈ 72 MB) e só a região visível é revelada, com todos os ajustes; arraste para mover |
+| Curva de tons | Pontos sobre os valores sRGB (como o olho vê), curva geral RGB e uma por canal R/G/B; interpolação monotônica (a curva nunca volta entre pontos) |
+| Misturador HSL | Matiz, saturação e luminância de 8 faixas (vermelho, laranja, amarelo, verde, azul-piscina, azul, púrpura, magenta) em OKLCh; cada cor se mistura com as vizinhas e cinzas não são afetados |
+| Correção de cores | Rodas de sombras, tons médios, realces e global (cor + intensidade + luminância), mesclagem e equilíbrio, em OKLab |
+| Nitidez | Intensidade, raio, detalhe (controle de halos) e máscara (só bordas), na luminância |
+| Redução de ruído | Luminância (filtro guiado, preserva bordas) com detalhe e contraste; cor (suavizada guiada pela luminância, em meia resolução) com detalhe e suavidade. Filtro clássico, não IA |
+
+Nitidez e ruído têm raios definidos na **resolução total**: na tela reduzida o efeito é proporcionalmente menor (como na foto de fato reduzida); para julgar, use o 1:1. Na exportação são aplicados no tamanho final.
+
+**Medido** (Xeon 4 núcleos, release, JPEG 6024×4020 q92; `--example develop_bench`):
+
+| Etapa | Tempo |
+|---|---|
+| Abrir JPEG para edição (2048 px) | ~0,42 s |
+| Revelar 2048 px, ajustes básicos | ~15 ms |
+| Revelar 2048 px com tudo ligado (curva, HSL, cores, nitidez, ruído) | ~270 ms |
+| Carregar resolução total para o 1:1 | ~0,16 s (uma vez por foto) |
+| Revelar região 1:1 de 1600×900 com tudo ligado | ~170 ms |
+| Foto inteira em 100% com tudo (exportação) | ~2,4 s |
+
+O que pesa é a redução de ruído (~130 ms em 2048 px) e o HSL (~60 ms). Ainda não medido no Ryzen 5 5600G (6 núcleos/12 threads).
+
+Ainda **não** existe: recorte/endireitar, correção de lente, máscaras locais e "Refinar saturação" da curva. O zoom do Culling continua sendo a prévia de 2048 px.
 
 ## 10. Fase 5: Exportação
 
@@ -265,7 +291,7 @@ Verificação feita no ambiente de desenvolvimento (Linux, Xeon 4 núcleos):
 | 3 | Culling: visualização rápida, notas, marcações, comparação, atalhos ✅ |
 | 4 | Develop: motor não destrutivo, presets ✅ (primeira etapa: tom e cor; recorte, HSL, nitidez e ruído pendentes) |
 | 5 | Export + Smart Export Engine: fila, perfis, marca d’água, nomes, escrita atômica ✅ |
-| 4b | Develop, segunda etapa: curva de tons, HSL, correção de cores, nitidez, redução de ruído, zoom 1:1 do RAW |
+| 4b | Develop, segunda etapa: zoom 1:1, curva de tons, HSL, correção de cores, nitidez, redução de ruído ✅ |
 | 6 | Aceleração por hardware (wgpu), Hardware Monitor completo (GPU), Benchmarks |
 
 ## 13. Riscos

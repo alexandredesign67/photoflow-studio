@@ -52,6 +52,7 @@ pub fn run() {
             commands::raw_engine_info,
             develop::develop_open,
             develop::develop_render,
+            develop::develop_render_region,
             develop::develop_save,
             develop::edit_history,
             develop::list_presets,

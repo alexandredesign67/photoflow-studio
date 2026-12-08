@@ -50,6 +50,14 @@ export type PhotoRow = {
   edit_version: number | null;
 };
 
+export type CurvePoint = [number, number];
+export type ToneCurve = { rgb: CurvePoint[]; r: CurvePoint[]; g: CurvePoint[]; b: CurvePoint[] };
+/** Faixas: vermelho, laranja, amarelo, verde, azul-piscina, azul, púrpura, magenta. */
+export type HslMix = { hue: number[]; sat: number[]; lum: number[] };
+export type Wheel = { hue: number; sat: number; lum: number };
+export type ColorGrade = { shadows: Wheel; midtones: Wheel; highlights: Wheel; global: Wheel; blending: number; balance: number };
+export type Sharpening = { amount: number; radius: number; detail: number; masking: number };
+export type NoiseReduction = { luminance: number; lumDetail: number; lumContrast: number; color: number; colorDetail: number; colorSmoothness: number };
 export type DevelopParams = {
   version: number;
   temp: number;
@@ -62,8 +70,13 @@ export type DevelopParams = {
   blacks: number;
   vibrance: number;
   saturation: number;
+  curve: ToneCurve;
+  hsl: HslMix;
+  grading: ColorGrade;
+  sharpening: Sharpening;
+  noise: NoiseReduction;
 };
-export type DevelopOpen = { params: DevelopParams; version: number | null; width: number; height: number; isRaw: boolean };
+export type DevelopOpen = { params: DevelopParams; version: number | null; width: number; height: number; fullWidth: number; fullHeight: number; isRaw: boolean };
 export type EditRow = { version: number; params: DevelopParams; label: string; created_at: string };
 export type PresetRow = { id: string; name: string; group_name: string; params: DevelopParams; created_at: string };
 
@@ -179,6 +192,12 @@ export const api = {
   developRender: async (photoId: string, params: DevelopParams) => {
     const buf = await invoke<ArrayBuffer>("develop_render", { photoId, params });
     return { histogram: new Uint32Array(buf.slice(0, 3072)), jpeg: new Blob([buf.slice(3072)], { type: "image/jpeg" }) };
+  },
+  /** Região da foto em 100% (zoom 1:1): posição/tamanho efetivos + JPEG. */
+  developRenderRegion: async (photoId: string, params: DevelopParams, x: number, y: number, width: number, height: number) => {
+    const buf = await invoke<ArrayBuffer>("develop_render_region", { photoId, params, x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)), width: Math.round(width), height: Math.round(height) });
+    const [rx, ry, rw, rh] = new Uint32Array(buf.slice(0, 16));
+    return { x: rx, y: ry, width: rw, height: rh, jpeg: new Blob([buf.slice(16)], { type: "image/jpeg" }) };
   },
   developSave: (photoId: string, params: DevelopParams, label: string) => invoke<{ version: number; thumbPath: string | null; previewPath: string | null } | null>("develop_save", { photoId, params, label }),
   editHistory: (photoId: string) => invoke<EditRow[]>("edit_history", { photoId }),

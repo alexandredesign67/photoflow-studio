@@ -5,14 +5,20 @@ import { api, errMsg, type DevelopParams, type EditRow, type EventRow, type Fold
 import { Button, PanelTitle, cx, inputSmCls } from "../components/ui";
 import { basename, fmtInt } from "../lib/format";
 import { Badges } from "./Culling";
+import {
+  CurveEditor, DEFAULT_CURVE, DEFAULT_GRADE, DEFAULT_HSL, DEFAULT_NOISE, DEFAULT_SHARPEN, DetailPanel, GradePanel, HslPanel, Section,
+  type Gesture, type Update,
+} from "./DevelopPanels";
 
 const STRIP_W = 96;
 const src = (p: string | null) => (p ? convertFileSrc(p) : null);
 
 export const DEFAULT_PARAMS: DevelopParams = {
-  version: 1, temp: 0, tint: 0, exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, vibrance: 0, saturation: 0,
+  version: 2, temp: 0, tint: 0, exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, vibrance: 0, saturation: 0,
+  curve: DEFAULT_CURVE, hsl: DEFAULT_HSL, grading: DEFAULT_GRADE, sharpening: DEFAULT_SHARPEN, noise: DEFAULT_NOISE,
 };
-type Key = Exclude<keyof DevelopParams, "version">;
+type Key = "temp" | "tint" | "exposure" | "contrast" | "highlights" | "shadows" | "whites" | "blacks" | "vibrance" | "saturation";
+const BASIC: Key[] = ["temp", "tint", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance", "saturation"];
 
 const GROUPS: Array<{ title: string; controls: Array<{ key: Key; label: string; min: number; max: number; step: number; hint?: string }> }> = [
   {
@@ -44,10 +50,39 @@ const GROUPS: Array<{ title: string; controls: Array<{ key: Key; label: string; 
 const LABEL: Record<Key, string> = Object.fromEntries(GROUPS.flatMap((g) => g.controls.map((c) => [c.key, c.label]))) as Record<Key, string>;
 
 const fmtVal = (k: Key, v: number) => (k === "exposure" ? `${v > 0 ? "+" : ""}${v.toFixed(2).replace(".", ",")}` : `${v > 0 ? "+" : ""}${Math.round(v)}`);
-const isDefault = (p: DevelopParams) => (Object.keys(DEFAULT_PARAMS) as Array<keyof DevelopParams>).every((k) => k === "version" || p[k] === 0);
-const same = (a: DevelopParams, b: DevelopParams) => (Object.keys(DEFAULT_PARAMS) as Array<keyof DevelopParams>).every((k) => k === "version" || a[k] === b[k]);
-function describe(p: DevelopParams) {
-  const parts = (Object.keys(LABEL) as Key[]).filter((k) => p[k] !== 0).map((k) => `${LABEL[k]} ${fmtVal(k, p[k])}`);
+/** Completa ajustes antigos (versão 1, presets) com os grupos novos no padrão. */
+export function normalize(p: Partial<DevelopParams>): DevelopParams {
+  return {
+    ...DEFAULT_PARAMS, ...p, version: 2,
+    curve: { ...DEFAULT_CURVE, ...p.curve },
+    hsl: { ...DEFAULT_HSL, ...p.hsl },
+    grading: { ...DEFAULT_GRADE, ...p.grading },
+    sharpening: { ...DEFAULT_SHARPEN, ...p.sharpening },
+    noise: { ...DEFAULT_NOISE, ...p.noise },
+  };
+}
+// Comparação estável (mesma ordem de chaves).
+const key = (p: DevelopParams) => {
+  const n = normalize(p);
+  return JSON.stringify([BASIC.map((k) => n[k]), n.curve.rgb, n.curve.r, n.curve.g, n.curve.b, n.hsl.hue, n.hsl.sat, n.hsl.lum,
+    ...(["shadows", "midtones", "highlights", "global"] as const).map((w) => [n.grading[w].hue, n.grading[w].sat, n.grading[w].lum]),
+    n.grading.blending, n.grading.balance, Object.values({ ...DEFAULT_SHARPEN, ...n.sharpening }), Object.values({ ...DEFAULT_NOISE, ...n.noise })]);
+};
+const DEFAULT_KEY = key(DEFAULT_PARAMS);
+const same = (a: DevelopParams, b: DevelopParams) => key(a) === key(b);
+const isDefault = (p: DevelopParams) => key(p) === DEFAULT_KEY;
+const curveOn = (p: DevelopParams) => ["rgb", "r", "g", "b"].some((c) => p.curve[c as "rgb"].length > 0);
+const hslOn = (p: DevelopParams) => [...p.hsl.hue, ...p.hsl.sat, ...p.hsl.lum].some((v) => v !== 0);
+const gradeOn = (p: DevelopParams) => (["shadows", "midtones", "highlights", "global"] as const).some((w) => p.grading[w].sat !== 0 || p.grading[w].lum !== 0);
+const detailOn = (p: DevelopParams) => p.sharpening.amount > 0 || p.noise.luminance > 0 || p.noise.color > 0;
+function describe(p0: DevelopParams) {
+  const p = normalize(p0);
+  const parts = BASIC.filter((k) => p[k] !== 0).map((k) => `${LABEL[k]} ${fmtVal(k, p[k])}`);
+  if (curveOn(p)) parts.push("Curva de tons");
+  if (hslOn(p)) parts.push("HSL");
+  if (gradeOn(p)) parts.push("Correção de cores");
+  if (p.sharpening.amount > 0) parts.push(`Nitidez ${Math.round(p.sharpening.amount)}`);
+  if (p.noise.luminance > 0 || p.noise.color > 0) parts.push("Redução de ruído");
   return parts.length ? parts.join(", ") : "Sem ajustes";
 }
 
@@ -98,6 +133,49 @@ function useRenderer(photoId: string | null, onError: (m: string) => void) {
   return { url, hist, busy, request, clear };
 }
 
+type Region = { url: string; x: number; y: number; w: number; h: number };
+
+/** Zoom 1:1: região da foto em 100%, "a mais recente vence". */
+function useRegion(onError: (m: string) => void) {
+  const [region, setRegion] = useState<Region | null>(null);
+  const [busy, setBusy] = useState(false);
+  const inflight = useRef(false);
+  const next = useRef<{ id: string; p: DevelopParams; x: number; y: number; w: number; h: number } | null>(null);
+  const urlRef = useRef<string | null>(null);
+  const pump = useCallback(() => {
+    if (inflight.current || !next.current) return;
+    const j = next.current;
+    next.current = null;
+    inflight.current = true;
+    setBusy(true);
+    api.developRenderRegion(j.id, j.p, j.x, j.y, j.w, j.h)
+      .then((r) => {
+        const u = URL.createObjectURL(r.jpeg);
+        if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+        urlRef.current = u;
+        setRegion({ url: u, x: r.x, y: r.y, w: r.width, h: r.height });
+      })
+      .catch((e) => onError(errMsg(e)))
+      .finally(() => {
+        inflight.current = false;
+        if (next.current) pump();
+        else setBusy(false);
+      });
+  }, [onError]);
+  const request = useCallback((id: string, p: DevelopParams, x: number, y: number, w: number, h: number) => {
+    next.current = { id, p, x, y, w, h };
+    pump();
+  }, [pump]);
+  const clear = useCallback(() => {
+    next.current = null;
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    urlRef.current = null;
+    setRegion(null);
+  }, []);
+  useEffect(() => () => { if (urlRef.current) URL.revokeObjectURL(urlRef.current); }, []);
+  return { region, busy, request, clear };
+}
+
 export function Develop({ revision, previewTick }: { revision: number; previewTick: number }) {
   const [folders, setFolders] = useState<FolderRow[]>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
@@ -108,7 +186,12 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   const [cursor, setCursor] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
-  const [opened, setOpened] = useState<{ id: string; isRaw: boolean; w: number; h: number } | null>(null);
+  const [opened, setOpened] = useState<{ id: string; isRaw: boolean; w: number; h: number; fw: number; fh: number } | null>(null);
+  const [zoom, setZoom] = useState<{ cx: number; cy: number } | null>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const fitImgRef = useRef<HTMLImageElement>(null);
+  const [view, setView] = useState({ w: 800, h: 600 });
+  const panRef = useRef<{ x: number; y: number; cx: number; cy: number; moved: boolean } | null>(null);
   const [params, setParams] = useState<DevelopParams>(DEFAULT_PARAMS);
   const [saved, setSaved] = useState<DevelopParams>(DEFAULT_PARAMS);
   const [undo, setUndo] = useState<DevelopParams[]>([]);
@@ -128,6 +211,8 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   const current = items[cursor] ?? null;
   const after = useRenderer(opened?.id ?? null, onError);
   const orig = useRenderer(opened?.id ?? null, onError);
+  const zoomR = useRegion(onError);
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
   useEffect(() => {
     Promise.all([api.folders(), api.events(), api.presets()])
@@ -201,14 +286,17 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
     setOpening(true);
     setError(null);
     setBefore(false);
+    setZoom(null);
+    zoomR.clear();
     after.clear();
     orig.clear();
     api.developOpen(currentId)
       .then((o) => {
         if (!alive) return;
-        setOpened({ id: currentId, isRaw: o.isRaw, w: o.width, h: o.height });
-        setParams(o.params);
-        setSaved(o.params);
+        setOpened({ id: currentId, isRaw: o.isRaw, w: o.width, h: o.height, fw: o.fullWidth, fh: o.fullHeight });
+        const p = normalize(o.params);
+        setParams(p);
+        setSaved(p);
         setUndo([]);
       })
       .catch((e) => { if (alive) { setOpened(null); setError(errMsg(e)); } })
@@ -221,11 +309,44 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   useEffect(() => { if (opened) after.request(params); }, [opened, params, after.request]);
   useEffect(() => { if (opened && before) orig.request(DEFAULT_PARAMS); }, [opened, before, orig.request]);
 
+  // Zoom 1:1.
+  useEffect(() => {
+    const el = viewRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setView({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const clampCenter = useCallback((cx: number, cy: number) => {
+    if (!opened) return { cx, cy };
+    const hw = (view.w * dpr) / 2, hh = (view.h * dpr) / 2;
+    const c = (v: number, half: number, full: number) => (full <= half * 2 ? full / 2 : Math.min(full - half, Math.max(half, v)));
+    return { cx: c(cx, hw, opened.fw), cy: c(cy, hh, opened.fh) };
+  }, [opened, view, dpr]);
+  useEffect(() => {
+    if (!opened || !zoom) return;
+    const w = Math.ceil(view.w * dpr), h = Math.ceil(view.h * dpr);
+    zoomR.request(opened.id, before ? DEFAULT_PARAMS : params, zoom.cx - w / 2, zoom.cy - h / 2, w, h);
+  }, [opened, zoom, view, dpr, before, params, zoomR.request]);
+  const zoomAt = (clientX: number, clientY: number) => {
+    const img = fitImgRef.current;
+    if (!opened || !img) return;
+    const r = img.getBoundingClientRect();
+    const fx = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+    const fy = Math.min(1, Math.max(0, (clientY - r.top) / r.height));
+    setZoom(clampCenter(fx * opened.fw, fy * opened.fh));
+  };
+  const toggleZoom = useCallback(() => {
+    if (!opened) return;
+    setZoom((z) => (z ? null : clampCenter(opened.fw / 2, opened.fh / 2)));
+  }, [opened, clampCenter]);
+
   const change = useCallback((p: DevelopParams) => {
     if (!same(params, p)) setUndo((u) => [...u.slice(-199), params]);
     setParams(p);
   }, [params]);
   const setOne = (k: Key, v: number) => setParams((cur) => ({ ...cur, [k]: v }));
+  const update: Update = (fn) => setParams((cur) => fn(cur));
   // Um passo de desfazer por gesto (do apertar ao soltar o controle), não por pixel arrastado.
   const gestureStart = useRef<DevelopParams | null>(null);
   const beginGesture = () => { gestureStart.current = params; };
@@ -234,6 +355,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
     gestureStart.current = null;
     if (g && !same(g, params)) setUndo((u) => [...u.slice(-199), g]);
   };
+  const gesture: Gesture = { begin: beginGesture, end: endGesture };
   const doUndo = useCallback(() => {
     if (!undo.length) return;
     setParams(undo[undo.length - 1]);
@@ -256,13 +378,14 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
       if (mod && k === "z") { e.preventDefault(); doUndo(); return; }
       if (mod || e.altKey) return;
       if (k === "\\") { e.preventDefault(); setBefore((b) => !b); return; }
+      if (k === "z") { e.preventDefault(); toggleZoom(); return; }
       if (t.matches("input[type=range]")) return; // as setas ajustam o controle focado
       if (k === "arrowright") { e.preventDefault(); move(1); }
       else if (k === "arrowleft") { e.preventDefault(); move(-1); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [copy, paste, doUndo, move]);
+  }, [copy, paste, doUndo, move, toggleZoom]);
 
   useEffect(() => {
     if (!notice) return;
@@ -287,7 +410,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
   const first = Math.max(0, Math.floor(stripLeft / STRIP_W) - 5);
   const last = Math.min(items.length, Math.ceil((stripLeft + stripW) / STRIP_W) + 5);
 
-  const applyPreset = (p: PresetRow) => change({ ...p.params });
+  const applyPreset = (p: PresetRow) => change(normalize(p.params));
   const savePreset = async () => {
     if (newPreset == null) return;
     try {
@@ -345,7 +468,7 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
         <div className="min-h-0 flex-1 overflow-auto pb-2">
           {history.length === 0 ? <p className="px-3 text-[11.5px] text-ink-3">Sem edições gravadas. O original nunca é alterado.</p> : null}
           {history.map((h) => (
-            <button key={h.version} onClick={() => change({ ...h.params })} title={`${h.label}\n${new Date(h.created_at).toLocaleString("pt-BR")}`}
+            <button key={h.version} onClick={() => change(normalize(h.params))} title={`${h.label}\n${new Date(h.created_at).toLocaleString("pt-BR")}`}
               className={cx("mx-1.5 flex w-[calc(100%-12px)] items-baseline gap-2 rounded-md px-2 py-1 text-left text-[12px] hover:bg-panel-2",
                 same(h.params, saved) ? "text-ink" : "text-ink-2")}>
               <span className="tnum shrink-0 text-[10.5px] text-ink-3">v{h.version}</span>
@@ -367,6 +490,10 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
             <input type="checkbox" checked={onlyPicked} onChange={(e) => setOnlyPicked(e.target.checked)} /> Só selecionadas
           </label>
           <div className="ml-auto flex items-center gap-1">
+            <button onClick={toggleZoom} aria-pressed={!!zoom} title="Ver em 100% (Z)" disabled={!opened}
+              className={cx("h-7 rounded-md px-2 text-[11.5px]", zoom ? "bg-panel-3 text-ink" : "text-ink-2 hover:bg-panel-2 hover:text-ink")}>
+              {zoom ? "100%" : "Ajustar"}
+            </button>
             <button onClick={() => setBefore((b) => !b)} aria-pressed={before} title="Antes / depois (\\)"
               className={cx("h-7 rounded-md px-2 text-[11.5px]", before ? "bg-panel-3 text-ink" : "text-ink-2 hover:bg-panel-2 hover:text-ink")}>
               {before ? "Antes" : "Depois"}
@@ -374,16 +501,48 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
           </div>
         </div>
         {error ? <p className="border-b border-bad/30 bg-bad/10 px-3 py-1.5 text-[12px] text-bad">{error}</p> : null}
-        <div className="relative flex min-h-0 flex-1 items-center justify-center p-3">
-          {shown ? (
-            <img src={shown} alt={current?.file_name ?? ""} draggable={false} className="max-h-full max-w-full object-contain" />
-          ) : current && src(current.preview_path) && opening ? (
-            <img src={src(current.preview_path)!} alt="" draggable={false} className="max-h-full max-w-full object-contain opacity-50" />
+        <div ref={viewRef} className={cx("relative min-h-0 flex-1 overflow-hidden", zoom ? "cursor-grab active:cursor-grabbing" : "")}
+          onPointerDown={(e) => {
+            if (!zoom || e.button !== 0) return;
+            (e.currentTarget as Element).setPointerCapture(e.pointerId);
+            panRef.current = { x: e.clientX, y: e.clientY, cx: zoom.cx, cy: zoom.cy, moved: false };
+          }}
+          onPointerMove={(e) => {
+            const pr = panRef.current;
+            if (!pr) return;
+            const dx = e.clientX - pr.x, dy = e.clientY - pr.y;
+            if (Math.abs(dx) + Math.abs(dy) > 3) pr.moved = true;
+            if (pr.moved) setZoom(clampCenter(pr.cx - dx * dpr, pr.cy - dy * dpr));
+          }}
+          onPointerUp={() => {
+            const pr = panRef.current;
+            panRef.current = null;
+            if (pr && !pr.moved) setZoom(null);
+          }}>
+          {zoom && opened ? (
+            zoomR.region ? (
+              <img src={zoomR.region.url} alt={current?.file_name ?? ""} draggable={false} className="absolute max-w-none select-none"
+                style={{
+                  width: zoomR.region.w / dpr, height: zoomR.region.h / dpr,
+                  left: view.w / 2 - (zoom.cx - zoomR.region.x) / dpr, top: view.h / 2 - (zoom.cy - zoomR.region.y) / dpr,
+                  imageRendering: "pixelated",
+                }} />
+            ) : <p className="absolute inset-0 flex items-center justify-center text-[13px] text-ink-3">Carregando a foto em 100%…</p>
           ) : (
-            <p className="text-[13px] text-ink-3">{items.length === 0 ? "Nenhuma foto neste filtro." : opening ? "Abrindo original…" : ""}</p>
+            <div className="flex h-full w-full items-center justify-center p-3">
+              {shown ? (
+                <img ref={fitImgRef} src={shown} alt={current?.file_name ?? ""} draggable={false} title="Clique para ver em 100% (Z)"
+                  className="max-h-full max-w-full cursor-zoom-in object-contain" onClick={(e) => zoomAt(e.clientX, e.clientY)} />
+              ) : current && src(current.preview_path) && opening ? (
+                <img src={src(current.preview_path)!} alt="" draggable={false} className="max-h-full max-w-full object-contain opacity-50" />
+              ) : (
+                <p className="text-[13px] text-ink-3">{items.length === 0 ? "Nenhuma foto neste filtro." : opening ? "Abrindo original…" : ""}</p>
+              )}
+            </div>
           )}
           {before ? <span className="absolute top-3 left-3 rounded bg-black/60 px-1.5 py-0.5 text-[11px] text-ink-2">Antes (sem ajustes)</span> : null}
-          {opening || after.busy ? <span className="absolute top-3 right-3 rounded bg-black/60 px-1.5 py-0.5 text-[11px] text-ink-3">{opening ? "Abrindo original…" : "Revelando…"}</span> : null}
+          {zoom ? <span className="absolute top-3 left-1/2 -translate-x-1/2 rounded bg-black/60 px-1.5 py-0.5 text-[11px] text-ink-2">100% · arraste para mover, clique para sair</span> : null}
+          {opening || after.busy || (zoom && zoomR.busy) ? <span className="absolute top-3 right-3 rounded bg-black/60 px-1.5 py-0.5 text-[11px] text-ink-3">{opening ? "Abrindo original…" : "Revelando…"}</span> : null}
           {notice ? <span className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-md bg-panel-3 px-3 py-1.5 text-[12px] text-ink shadow">{notice}</span> : null}
         </div>
         {current ? (
@@ -410,12 +569,12 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
           })}
         </div>
         <div className="flex h-6 shrink-0 items-center border-t border-edge bg-panel px-3 text-[11px] text-ink-3">
-          <span className="ml-auto">← → foto · \ antes/depois · Ctrl+Z desfazer · Ctrl+Shift+C/V copiar/colar ajustes · duplo clique no controle zera</span>
+          <span className="ml-auto">← → foto · Z ou clique: 100% · \ antes/depois · Ctrl+Z desfazer · Ctrl+Shift+C/V copiar/colar ajustes · duplo clique no controle zera</span>
         </div>
       </section>
 
       {/* Direita: histograma e controles */}
-      <aside className="w-72 shrink-0 overflow-auto border-l border-edge bg-panel">
+      <aside className="w-80 shrink-0 overflow-auto border-l border-edge bg-panel">
         <PanelTitle>Histograma</PanelTitle>
         <Histogram data={before ? orig.hist : after.hist} />
         <div className="flex flex-wrap gap-1 px-3 pt-3">
@@ -442,6 +601,18 @@ export function Develop({ revision, previewTick }: { revision: number; previewTi
             ))}
           </div>
         ))}
+        <Section title="Curva de tons" active={curveOn(params)} onReset={() => change({ ...params, curve: DEFAULT_CURVE })}>
+          <CurveEditor curve={params.curve} update={update} gesture={gesture} disabled={!opened} hist={before ? orig.hist : after.hist} />
+        </Section>
+        <Section title="Misturador de cores (HSL)" active={hslOn(params)} onReset={() => change({ ...params, hsl: DEFAULT_HSL })}>
+          <HslPanel hsl={params.hsl} update={update} gesture={gesture} disabled={!opened} />
+        </Section>
+        <Section title="Correção de cores" active={gradeOn(params)} onReset={() => change({ ...params, grading: DEFAULT_GRADE })}>
+          <GradePanel grade={params.grading} update={update} gesture={gesture} disabled={!opened} />
+        </Section>
+        <Section title="Detalhe" active={detailOn(params)} onReset={() => change({ ...params, sharpening: DEFAULT_SHARPEN, noise: DEFAULT_NOISE })}>
+          <DetailPanel sharpening={params.sharpening} noise={params.noise} update={update} gesture={gesture} disabled={!opened} />
+        </Section>
         <div className="px-3 py-3">
           {syncAsk ? (
             <div className="rounded-md border border-edge-strong p-2 text-[12px] text-ink-2">

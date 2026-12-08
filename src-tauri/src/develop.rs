@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pf_core::catalog::{EditRow, PhotoSource, PresetRow};
 use pf_core::develop::{
-    DevelopParams, WORKING_SIDE, WorkingImage, load_working, render, rerender_previews,
+    DevelopParams, FullSource, WORKING_SIDE, WorkingImage, load_working, render, rerender_previews,
     store_edited_previews, to_jpeg,
 };
 use pf_core::previews::PreviewProgress;
@@ -18,6 +18,8 @@ use crate::state::AppState;
 
 /// Imagem de trabalho em memória: (foto, hash do original, imagem).
 pub type WorkingCache = Option<(String, String, Arc<WorkingImage>)>;
+/// Original em resolução total (zoom 1:1): (foto, hash, imagem). Uma foto por vez.
+pub type FullCache = Option<(String, String, Arc<FullSource>)>;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +28,9 @@ pub struct DevelopOpen {
     version: Option<i64>,
     width: u32,
     height: u32,
+    /// Tamanho da foto em resolução total (para o zoom 1:1).
+    full_width: u32,
+    full_height: u32,
     is_raw: bool,
 }
 
@@ -66,6 +71,8 @@ pub async fn develop_open(app: AppHandle, photo_id: String) -> CmdResult<Develop
         version: edit.map(|e| e.version),
         width: img.width,
         height: img.height,
+        full_width: (img.width as f32 / img.scale).round() as u32,
+        full_height: (img.height as f32 / img.scale).round() as u32,
         is_raw: src.format.is_raw(),
     })
 }
@@ -83,6 +90,66 @@ pub async fn develop_render(
         let jpeg = to_jpeg(&r.image, 88)?;
         let mut out = Vec::with_capacity(768 * 4 + jpeg.len());
         for v in &r.histogram {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&jpeg);
+        Ok::<_, pf_core::Error>(out)
+    })
+    .await
+    .map_err(|e| CmdError::Msg(e.to_string()))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Revela uma região da foto em 100% (zoom 1:1). Resposta binária: x, y, largura e
+/// altura efetivas (4 × u32 LE) + JPEG.
+#[tauri::command]
+pub async fn develop_render_region(
+    app: AppHandle,
+    photo_id: String,
+    params: DevelopParams,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> CmdResult<tauri::ipc::Response> {
+    let state = app.state::<AppState>();
+    let src = with_catalog(&state, |c| c.photo_source(&photo_id))?;
+    let cached = state
+        .develop_full
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(id, hash, _)| *id == src.id && *hash == src.content_hash)
+        .map(|(_, _, f)| f.clone());
+    let full = match cached {
+        Some(f) => f,
+        None => {
+            if src.missing || !src.path.is_file() {
+                return Err(CmdError::Msg(format!(
+                    "Arquivo original não encontrado: {}",
+                    src.path.display()
+                )));
+            }
+            // Libera a anterior antes de carregar (24 MP ocupam 72–144 MB).
+            *state.develop_full.lock().unwrap() = None;
+            let (path, format) = (src.path.clone(), src.format);
+            let f = Arc::new(
+                tauri::async_runtime::spawn_blocking(move || FullSource::load(&path, format))
+                    .await
+                    .map_err(|e| CmdError::Msg(e.to_string()))??,
+            );
+            *state.develop_full.lock().unwrap() =
+                Some((src.id.clone(), src.content_hash.clone(), f.clone()));
+            f
+        }
+    };
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let x = x.min(full.width.saturating_sub(1));
+        let y = y.min(full.height.saturating_sub(1));
+        let img = full.render_region(&params, x, y, width, height);
+        let jpeg = to_jpeg(&img, 90)?;
+        let mut out = Vec::with_capacity(16 + jpeg.len());
+        for v in [x, y, img.width(), img.height()] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&jpeg);

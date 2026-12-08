@@ -21,7 +21,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::Catalog;
-use crate::develop::{DevelopParams, WorkingImage, decode_linear, render};
+use crate::develop::{DevelopParams, WorkingImage, decode_linear_ex, render};
 use crate::error::{Error, Result};
 use crate::formats::Format;
 use crate::now_rfc3339;
@@ -1011,14 +1011,15 @@ pub fn render_for_export(
         }
         _ => None,
     };
-    let (lin, kind) = decode_linear(&it.path, it.format, need_long)?;
+    let (lin, kind, full_long) = decode_linear_ex(&it.path, it.format, need_long)?;
     let (tw, th) = settings.target_size(lin.width(), lin.height());
     let lin = if (tw, th) != lin.dimensions() {
         image::imageops::resize(&lin, tw, th, FilterType::Lanczos3)
     } else {
         lin
     };
-    let work = WorkingImage::from_linear(lin, kind);
+    let scale = lin.width().max(lin.height()) as f32 / full_long.max(1) as f32;
+    let work = WorkingImage::from_linear(lin, kind).with_scale(scale);
     let mut img = render(&work, &it.params).image;
     drop(work);
     if let Some(sh) = &settings.sharpen {

@@ -21,7 +21,13 @@ fn main() {
         ("Entrega HD 2048, q90", Some(2048), 90, false, None),
         ("Instagram 1350, q88", Some(1350), 88, false, None),
         ("Aresta 3450, q81, nitidez tela", Some(3450), 81, true, None),
-        ("Aresta 3450, q90, nitidez, até 1000 K", Some(3450), 90, true, Some(1000)),
+        (
+            "Aresta 3450, q90, nitidez, até 1000 K",
+            Some(3450),
+            90,
+            true,
+            Some(1000),
+        ),
     ];
     for (name, px, q, sharp, max_kb) in profiles {
         let settings = ExportSettings {

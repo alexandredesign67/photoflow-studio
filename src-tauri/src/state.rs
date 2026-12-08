@@ -23,6 +23,8 @@ pub struct AppState {
     pub previews: Mutex<crate::previews::PreviewCtl>,
     /// Imagem de trabalho da foto aberta no Develop.
     pub develop: Mutex<crate::develop::WorkingCache>,
+    /// Original em resolução total da foto aberta, para o zoom 1:1.
+    pub develop_full: Mutex<crate::develop::FullCache>,
     pub export: Mutex<crate::export::ExportCtl>,
 }
 
@@ -38,6 +40,7 @@ impl AppState {
             hardware: pf_core::hardware::detect(),
             previews: Mutex::new(Default::default()),
             develop: Mutex::new(None),
+            develop_full: Mutex::new(None),
             export: Mutex::new(Default::default()),
         }
     }
