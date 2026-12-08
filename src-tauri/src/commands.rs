@@ -1,7 +1,8 @@
 use crate::state::{AppState, backups_dir_for};
 use pf_core::Catalog;
 use pf_core::catalog::{
-    CatalogStats, CullCounts, EventRow, FolderRow, ImportSessionRow, PhotoPage, PhotoQuery,
+    CatalogStats, CullCounts, EventRow, FolderRemovalInfo, FolderRow, ImportSessionRow, PhotoPage,
+    PhotoQuery,
 };
 use pf_core::hardware::{HardwareInfo, LiveUsage};
 use pf_core::import::{ImportOptions, ImportReport};
@@ -112,6 +113,24 @@ pub fn catalog_stats(state: State<AppState>) -> CmdResult<CatalogStats> {
 #[tauri::command]
 pub fn list_folders(state: State<AppState>) -> CmdResult<Vec<FolderRow>> {
     with_catalog(&state, |c| c.list_folders())
+}
+
+#[tauri::command]
+pub fn folder_removal_info(
+    state: State<AppState>,
+    folder_id: String,
+) -> CmdResult<FolderRemovalInfo> {
+    with_catalog(&state, |c| c.folder_removal_info(&folder_id))
+}
+
+/// Tira a pasta do catálogo. Os arquivos no disco não são tocados.
+#[tauri::command]
+pub fn remove_folder(state: State<AppState>, folder_id: String) -> CmdResult<FolderRemovalInfo> {
+    let info = with_catalog(&state, |c| c.remove_folder(&folder_id))?;
+    // A foto aberta no Develop pode ter sido desta pasta.
+    *state.develop.lock().unwrap() = None;
+    *state.develop_full.lock().unwrap() = None;
+    Ok(info)
 }
 
 #[tauri::command]

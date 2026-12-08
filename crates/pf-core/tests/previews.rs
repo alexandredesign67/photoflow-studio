@@ -163,3 +163,84 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+#[test]
+fn removing_a_folder_forgets_it_but_never_touches_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("jogo_a");
+    let b = dir.path().join("jogo_b");
+    big_jpeg(&a.join("A1.JPG"), 800, 600, 1);
+    big_jpeg(&a.join("A2.JPG"), 810, 600, 1);
+    big_jpeg(&b.join("B1.JPG"), 820, 600, 1);
+    let hashes: Vec<_> = [a.join("A1.JPG"), a.join("A2.JPG")]
+        .iter()
+        .map(|p| paths::hash_file(p).unwrap())
+        .collect();
+
+    let cat = Catalog::open(&dir.path().join("cat.pfcat")).unwrap();
+    for src in [&a, &b] {
+        let opts = ImportOptions {
+            source: src.clone(),
+            mode: ImportMode::Reference,
+            event_id: None,
+            recursive: true,
+            skip_duplicates: true,
+        };
+        run_import(&cat, &opts, 2, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    }
+    build_previews(&cat, 2, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let all = cat
+        .list_photos(&PhotoQuery {
+            sort: Some("name".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.total, 3);
+    let a1 = all
+        .items
+        .iter()
+        .find(|p| p.file_name == "A1.JPG")
+        .unwrap()
+        .id
+        .clone();
+    cat.set_rating(std::slice::from_ref(&a1), 4).unwrap();
+    let params = pf_core::develop::DevelopParams {
+        exposure: 0.5,
+        ..Default::default()
+    };
+    cat.save_edit(std::slice::from_ref(&a1), &params, "teste")
+        .unwrap();
+    let (thumb, std_prev) = cat.preview_paths(&a1).unwrap();
+    let (thumb, std_prev) = (thumb.unwrap(), std_prev.unwrap());
+    assert!(Path::new(&thumb).is_file());
+
+    let folders = cat.list_folders().unwrap();
+    let fa = folders.iter().find(|f| f.path.ends_with("jogo_a")).unwrap();
+    let info = cat.folder_removal_info(&fa.id).unwrap();
+    assert_eq!((info.photos, info.edited, info.marked), (2, 1, 1));
+
+    let done = cat.remove_folder(&fa.id).unwrap();
+    assert_eq!(done.photos, 2);
+    let left = cat.list_photos(&PhotoQuery::default()).unwrap();
+    assert_eq!(left.total, 1);
+    assert_eq!(left.items[0].file_name, "B1.JPG");
+    assert_eq!(cat.list_folders().unwrap().len(), 1);
+    assert!(cat.edit_history(&a1).unwrap().is_empty());
+    // Cache de prévias apagado; a outra pasta mantém o dela.
+    assert!(!Path::new(&thumb).exists() && !Path::new(&std_prev).exists());
+    assert!(Path::new(&cat.preview_paths(&left.items[0].id).unwrap().0.unwrap()).is_file());
+    // Originais intactos, e importar de novo traz as fotos de volta.
+    for (p, h) in [a.join("A1.JPG"), a.join("A2.JPG")].iter().zip(&hashes) {
+        assert_eq!(&paths::hash_file(p).unwrap(), h);
+    }
+    assert!(cat.remove_folder(&fa.id).is_err(), "pasta já removida");
+    let opts = ImportOptions {
+        source: a.clone(),
+        mode: ImportMode::Reference,
+        event_id: None,
+        recursive: true,
+        skip_duplicates: true,
+    };
+    let rep = run_import(&cat, &opts, 2, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(rep.imported, 2, "{rep:?}");
+}

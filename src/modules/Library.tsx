@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertTriangle, CalendarPlus, Copy, Download, Folder, FolderSearch, Images, LayoutGrid, List, Search, X } from "lucide-react";
-import { api, errMsg, type EventRow, type FolderRow, type PhotoQuery, type PhotoRow } from "../lib/api";
+import { AlertTriangle, CalendarPlus, Copy, Download, Folder, FolderMinus, FolderSearch, Images, LayoutGrid, List, Search, X } from "lucide-react";
+import { api, errMsg, type EventRow, type FolderRemovalInfo, type FolderRow, type PhotoQuery, type PhotoRow } from "../lib/api";
 import { Badges } from "./Culling";
 import { Button, PanelTitle, cx, inputCls, inputSmCls } from "../components/ui";
 import { basename, fmtBytes, fmtCapture, fmtInt } from "../lib/format";
@@ -30,6 +30,7 @@ export function Library({ revision, previewTick, onImport, onChanged }: { revisi
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [panels, setPanels] = useState(true);
   const [newEvent, setNewEvent] = useState(false);
+  const [removing, setRemoving] = useState<FolderRow | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewH, setViewH] = useState(600);
@@ -262,6 +263,8 @@ export function Library({ revision, previewTick, onImport, onChanged }: { revisi
               title={f.path}
               count={f.photo_count}
               warn={f.missing_count > 0 ? `${f.missing_count} ausente(s)` : undefined}
+              onRemove={() => setRemoving(f)}
+              removeLabel={`Remover a pasta ${basename(f.path)} do catálogo`}
             />
           ))}
           <PanelTitle action={<button className="text-ink-3 hover:text-ink" title="Novo evento" aria-label="Novo evento" onClick={() => setNewEvent(true)}><CalendarPlus size={14} /></button>}>Eventos</PanelTitle>
@@ -401,6 +404,20 @@ export function Library({ revision, previewTick, onImport, onChanged }: { revisi
 
       {panels ? <InfoPanel photo={current} events={events} onReveal={(p) => revealItemInDir(p).catch((e) => setError(errMsg(e)))} /> : null}
 
+      {removing ? (
+        <RemoveFolderDialog
+          folder={removing}
+          onClose={() => setRemoving(null)}
+          onRemoved={(f) => {
+            setRemoving(null);
+            if (source.kind === "folder" && source.id === f.id) setSource({ kind: "all" });
+            setSelected(new Set());
+            loadSide();
+            onChanged();
+          }}
+        />
+      ) : null}
+
       {newEvent ? (
         <NewEventDialog
           onClose={() => setNewEvent(false)}
@@ -414,18 +431,74 @@ export function Library({ revision, previewTick, onImport, onChanged }: { revisi
   );
 }
 
-function SideItem({ active, onClick, icon, label, title, count, warn }: { active: boolean; onClick: () => void; icon: React.ReactNode; label: string; title?: string; count?: number; warn?: string }) {
+function SideItem({ active, onClick, icon, label, title, count, warn, onRemove, removeLabel }: {
+  active: boolean; onClick: () => void; icon: React.ReactNode; label: string; title?: string; count?: number; warn?: string;
+  onRemove?: () => void; removeLabel?: string;
+}) {
   return (
-    <button
-      onClick={onClick}
-      title={title ?? label}
-      className={cx("mx-1.5 flex items-center gap-2 rounded-md px-2 py-1 text-left text-[12.5px]", active ? "bg-panel-3 text-ink" : "text-ink-2 hover:bg-panel-2 hover:text-ink")}
+    <div
+      className={cx("group mx-1.5 flex items-center rounded-md", active ? "bg-panel-3 text-ink" : "text-ink-2 hover:bg-panel-2 hover:text-ink")}
+      onContextMenu={onRemove ? (e) => { e.preventDefault(); onRemove(); } : undefined}
     >
-      <span className="text-ink-3">{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {warn ? <AlertTriangle size={12} className="text-warn" aria-label={warn} /> : null}
-      {count != null ? <span className="tnum text-[11px] text-ink-3">{fmtInt(count)}</span> : null}
-    </button>
+      <button onClick={onClick} title={title ?? label} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-[12.5px]">
+        <span className="text-ink-3">{icon}</span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {warn ? <AlertTriangle size={12} className="text-warn" aria-label={warn} /> : null}
+        {count != null ? <span className={cx("tnum text-[11px] text-ink-3", onRemove && "group-hover:hidden")}>{fmtInt(count)}</span> : null}
+      </button>
+      {onRemove ? (
+        <button className="hidden pr-2 text-ink-3 hover:text-bad group-hover:block" title={removeLabel} aria-label={removeLabel} onClick={onRemove}>
+          <FolderMinus size={13} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Confirmação antes de tirar uma pasta do catálogo (os arquivos ficam no disco). */
+function RemoveFolderDialog({ folder, onClose, onRemoved }: { folder: FolderRow; onClose: () => void; onRemoved: (f: FolderRow) => void }) {
+  const [info, setInfo] = useState<FolderRemovalInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.folderRemovalInfo(folder.id).then(setInfo).catch((e) => setError(errMsg(e)));
+  }, [folder.id]);
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.removeFolder(folder.id);
+      onRemoved(folder);
+    } catch (e) {
+      setError(errMsg(e));
+      setBusy(false);
+    }
+  };
+  const lost = info ? [
+    info.edited ? `${fmtInt(info.edited)} com edição` : null,
+    info.marked ? `${fmtInt(info.marked)} com estrelas, seleção ou rótulo` : null,
+  ].filter(Boolean) : [];
+  return (
+    <Modal title="Remover pasta do catálogo" onClose={busy ? undefined : onClose} width={460}>
+      <div className="space-y-3 text-[12.5px] text-ink-2">
+        <p>
+          <span className="font-medium text-ink">{basename(folder.path)}</span>
+          <span className="block break-all text-[11.5px] text-ink-3">{folder.path}</span>
+        </p>
+        <p>
+          {info ? `${fmtInt(info.photos)} foto${info.photos === 1 ? "" : "s"} sai${info.photos === 1 ? "" : "em"} do PhotoFlow` : "Contando fotos…"}
+          {lost.length ? <>, incluindo <span className="text-warn">{lost.join(" e ")}</span>. Essas edições e marcações serão perdidas.</> : "."}
+        </p>
+        <p className="rounded-md border border-edge bg-panel p-2 text-ink">
+          Os arquivos no disco <b>não são apagados</b>. Para trazer a pasta de volta, basta importá-la de novo.
+        </p>
+        {error ? <p className="text-bad">{error}</p> : null}
+        <div className="flex justify-end gap-2 pt-1">
+          <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>Cancelar</Button>
+          <Button type="button" variant="danger" onClick={remove} disabled={busy || !info}>{busy ? "Removendo…" : "Remover do catálogo"}</Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

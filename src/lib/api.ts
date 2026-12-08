@@ -20,6 +20,7 @@ export type CatalogStats = {
   rejected: number;
 };
 
+export type FolderRemovalInfo = { path: string; photos: number; edited: number; marked: number };
 export type FolderRow = { id: string; path: string; managed: boolean; added_at: string; photo_count: number; missing_count: number };
 export type EventRow = { id: string; name: string; event_date: string | null; location: string; photo_count: number };
 
@@ -190,6 +191,8 @@ export const api = {
   closeCatalog: () => invoke<void>("close_catalog"),
   stats: () => invoke<CatalogStats>("catalog_stats"),
   folders: () => invoke<FolderRow[]>("list_folders"),
+  folderRemovalInfo: (folderId: string) => invoke<FolderRemovalInfo>("folder_removal_info", { folderId }),
+  removeFolder: (folderId: string) => invoke<FolderRemovalInfo>("remove_folder", { folderId }),
   events: () => invoke<EventRow[]>("list_events"),
   createEvent: (name: string, eventDate: string | null, location: string) => invoke<string>("create_event", { name, eventDate, location }),
   assignEvent: (photoIds: string[], eventId: string | null) => invoke<number>("assign_event", { photoIds, eventId }),

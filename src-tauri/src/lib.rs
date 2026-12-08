@@ -32,6 +32,8 @@ pub fn run() {
             commands::close_catalog,
             commands::catalog_stats,
             commands::list_folders,
+            commands::folder_removal_info,
+            commands::remove_folder,
             commands::list_events,
             commands::create_event,
             commands::assign_event,

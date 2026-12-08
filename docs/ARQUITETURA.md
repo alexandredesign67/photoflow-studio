@@ -153,6 +153,8 @@ Medições no ambiente de desenvolvimento (Xeon 4 núcleos, build release, arqui
 
 Ferramentas: `cargo run --release -p pf-core --example preview_bench <catálogo>` e `--example raw_validate <pasta>`.
 
+**Remover pasta do catálogo** (Library: ícone ao passar o mouse na pasta ou clique com o botão direito). A confirmação mostra quantas fotos saem e quantas têm edição ou marcação (estrelas, seleção, rótulo), que se perdem. Numa transação, as fotos e tudo ligado a elas (edições, metadados, prévias, histórico de exportação) saem do catálogo, e o cache de prévias delas é apagado. **Os arquivos da pasta nunca são tocados**; importar de novo traz as fotos (sem as edições). A remoção é recusada durante uma importação ou se fotos da pasta estão numa exportação não concluída.
+
 ## 8. Fase 3: Culling (triagem)
 
 Módulo **Culling**: prévia grande, tira de miniaturas e controle só pelo teclado.

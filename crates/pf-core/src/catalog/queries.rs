@@ -14,6 +14,16 @@ pub struct FolderRow {
     pub missing_count: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderRemovalInfo {
+    pub path: String,
+    pub photos: i64,
+    /// Fotos com edição gravada.
+    pub edited: i64,
+    /// Fotos com estrelas, seleção/rejeição ou rótulo de cor.
+    pub marked: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRow {
     pub id: String,
@@ -191,6 +201,93 @@ impl Catalog {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// O que se perde ao tirar uma pasta do catálogo (para a confirmação).
+    pub fn folder_removal_info(&self, folder_id: &str) -> Result<FolderRemovalInfo> {
+        let r = self.conn.query_row(
+            "SELECT f.path,
+                    (SELECT count(*) FROM photos p WHERE p.folder_id = f.id),
+                    (SELECT count(*) FROM photos p WHERE p.folder_id = f.id AND p.current_edit_version IS NOT NULL),
+                    (SELECT count(*) FROM photos p WHERE p.folder_id = f.id AND (p.rating > 0 OR p.flag <> 0 OR p.color_label IS NOT NULL))
+             FROM folders f WHERE f.id = ?1",
+            params![folder_id],
+            |r| {
+                Ok(FolderRemovalInfo {
+                    path: r.get(0)?,
+                    photos: r.get(1)?,
+                    edited: r.get(2)?,
+                    marked: r.get(3)?,
+                })
+            },
+        );
+        match r {
+            Ok(i) => Ok(i),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(Error::Other("pasta não encontrada no catálogo".into()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Tira uma pasta do catálogo: as fotos dela, edições, marcações e prévias somem do
+    /// catálogo e o cache de prévias delas é apagado. **Nenhum arquivo da pasta é tocado**;
+    /// importar a pasta de novo traz as fotos de volta (sem as edições).
+    pub fn remove_folder(&self, folder_id: &str) -> Result<FolderRemovalInfo> {
+        let info = self.folder_removal_info(folder_id)?;
+        let importing: i64 = self.conn.query_row(
+            "SELECT count(*) FROM import_sessions WHERE status = 'running'",
+            [],
+            |r| r.get(0),
+        )?;
+        if importing > 0 {
+            return Err(Error::Other(
+                "há uma importação em andamento; espere terminar para remover a pasta".into(),
+            ));
+        }
+        let exporting: i64 = self.conn.query_row(
+            "SELECT count(*) FROM export_history h
+               JOIN export_jobs j ON j.id = h.job_id
+               JOIN photos p ON p.id = h.photo_id
+             WHERE p.folder_id = ?1 AND h.status = 'pending'
+               AND j.status IN ('queued', 'running', 'paused', 'interrupted')",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        if exporting > 0 {
+            return Err(Error::Other(format!(
+                "{exporting} foto(s) desta pasta estão numa exportação não concluída; termine ou exclua a exportação antes"
+            )));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let stale: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT v.cache_path FROM previews v JOIN photos p ON p.id = v.photo_id WHERE p.folder_id = ?1",
+            )?;
+            st.query_map(params![folder_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        // Tabelas filhas (edições, metadados, prévias, coleções, histórico de exportação)
+        // saem por ON DELETE CASCADE.
+        tx.execute(
+            "DELETE FROM photos WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+        tx.commit()?;
+        // Só arquivos dentro da pasta de prévias do catálogo (nunca um caminho absoluto
+        // ou com "..").
+        let dir = crate::previews::previews_dir(self.path());
+        for rel in stale {
+            let r = Path::new(&rel);
+            if r.is_relative()
+                && r.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                let _ = std::fs::remove_file(dir.join(r));
+            }
+        }
+        Ok(info)
     }
 
     fn folder_path(&self, folder_id: &str) -> Result<PathBuf> {
@@ -606,8 +703,9 @@ impl Catalog {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut up = tx.prepare(
+                // A foto pode ter saído do catálogo (pasta removida) enquanto a prévia era gerada.
                 "INSERT INTO previews (photo_id, size, content_hash, edit_version, cache_path, width, height, created_at)
-                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)
+                 SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM photos WHERE id = ?1)
                  ON CONFLICT (photo_id, size) DO UPDATE SET content_hash = excluded.content_hash, edit_version = NULL,
                    cache_path = excluded.cache_path, width = excluded.width, height = excluded.height, created_at = excluded.created_at",
             )?;
