@@ -12,6 +12,15 @@ fn main() {
         let bytes = std::fs::read(&f).unwrap();
         let read = t.elapsed();
         let t = Instant::now();
+        let full = pf_core::jpeg::decode_bytes(&bytes, None).unwrap();
+        println!(
+            "  decodificar inteira: {:?} ({}×{})",
+            t.elapsed(),
+            full.image.width(),
+            full.image.height()
+        );
+        drop(full);
+        let t = Instant::now();
         let dec = pf_core::jpeg::decode_bytes(&bytes, Some(3450)).unwrap();
         let decode = t.elapsed();
         let (w, h) = dec.image.dimensions();

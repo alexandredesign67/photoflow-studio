@@ -97,6 +97,8 @@ pub fn build_previews(
     on_progress(&progress);
 
     for chunk in jobs.chunks(BATCH) {
+        // A exportação tem prioridade: as prévias esperam ela terminar.
+        crate::export::yield_to_export(&cancel);
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;

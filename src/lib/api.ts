@@ -135,7 +135,12 @@ export type ExportProgress = {
   job_id: string; total: number; done: number; failed: number; skipped: number; current: string | null; status: string;
   /** Concluídas desde que o trabalho começou/foi retomado, e o tempo gasto nisso. */
   run_done: number; elapsed_ms: number;
+  /** Fotos em paralelo e tempo somado de cada etapa (ms), na ordem de STAGE_NAMES. */
+  threads: number; stages_ms: number[];
 };
+
+/** Etapas medidas da exportação (mesma ordem do motor). */
+export const STAGE_NAMES = ["ler", "decodificar", "redimensionar", "revelar", "nitidez de saída", "codificar", "gravar"];
 
 export type ImportSession = {
   id: string;

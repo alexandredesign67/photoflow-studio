@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { FolderOpen, Pause, Play, Plus, Trash2, X } from "lucide-react";
 import {
-  api, errMsg, type EventRow, type ExportConfig, type ExportJob, type ExportProfile, type ExportProgress, type ExportSettings, type FolderRow, type PhotoQuery,
+  api, errMsg, STAGE_NAMES, type EventRow, type ExportConfig, type ExportJob, type ExportProfile, type ExportProgress, type ExportSettings, type FolderRow, type PhotoQuery,
 } from "../lib/api";
 import { Button, Field, PanelTitle, cx, inputCls, inputSmCls } from "../components/ui";
 import { basename, fmtInt } from "../lib/format";
@@ -427,6 +427,7 @@ export function Export({ revision }: { revision: number }) {
                 {fmtInt(done)} de {fmtInt(j.total)}{j.skipped ? ` · ${fmtInt(running && lp ? lp.skipped : j.skipped)} já existiam` : ""}{failed ? ` · ${fmtInt(failed)} com erro` : ""}
                 {running && lp ? <Speed p={lp} /> : null}
                 {!running && j.status === "completed" ? <Duration job={j} /> : null}
+                {lp ? <Stages p={lp} /> : null}
               </div>
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {running ? <Button variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => act(() => api.pauseExport(j.id))}><Pause size={11} />Pausar</Button> : null}
@@ -475,6 +476,26 @@ function Speed({ p }: { p: ExportProgress }) {
   return (
     <div>
       {rate.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} fotos/s · faltam {fmtDuration(left / rate)}
+    </div>
+  );
+}
+
+/** Média por foto de cada etapa, medida nesta execução: mostra onde está o gargalo. */
+function Stages({ p }: { p: ExportProgress }) {
+  const n = p.run_done;
+  const total = (p.stages_ms ?? []).reduce((a, b) => a + b, 0);
+  if (!p.stages_ms || n < 1 || total === 0) return null;
+  const parts = p.stages_ms.map((ms, i) => `${STAGE_NAMES[i]} ${Math.round(ms / n)}`);
+  // Ler e gravar dependem do disco; se pesam mais de um terço, o disco é o gargalo.
+  const disk = (p.stages_ms[0] + p.stages_ms[6]) / total;
+  return (
+    <div className="mt-0.5 text-[10.5px] leading-snug text-ink-3" title="Tempo médio de cada etapa por foto, em milissegundos, em cada núcleo">
+      Por foto (ms): {parts.join(" · ")} · {p.threads} em paralelo
+      {disk > 0.33 ? (
+        <div className="mt-0.5 text-warn">
+          O disco está limitando a velocidade ({Math.round(disk * 100)}% do tempo lendo e gravando). Cartão de memória, pendrive e HD externo são lentos: importe copiando as fotos para o SSD e exporte para o SSD.
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -829,6 +829,8 @@ pub fn rerender_previews(
     let mut errors = Vec::new();
     let mut done = 0;
     for chunk in photo_ids.chunks(threads.max(1) * 2) {
+        // A exportação tem prioridade: as prévias esperam ela terminar.
+        crate::export::yield_to_export(&std::sync::atomic::AtomicBool::new(false));
         let mut jobs = Vec::new();
         for id in chunk {
             match (cat.photo_source(id), cat.current_edit(id)) {

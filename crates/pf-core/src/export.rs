@@ -9,9 +9,10 @@
 //!   refeitas).
 //! - Exportação inteligente: opcionalmente pula fotos já exportadas para a mesma pasta com a
 //!   mesma edição e a mesma configuração, cujo arquivo ainda existe.
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use image::imageops::FilterType;
@@ -293,6 +294,68 @@ pub struct ExportProgress {
     /// foi retomado, e o tempo gasto nisso: a interface mostra fotos/s e o tempo restante.
     pub run_done: usize,
     pub elapsed_ms: u64,
+    /// Fotos em paralelo neste trabalho.
+    pub threads: usize,
+    /// Tempo somado de cada etapa ([`STAGE_NAMES`]), em ms, das fotos feitas nesta rodada.
+    pub stages_ms: Vec<u64>,
+}
+
+/// Exportações em andamento. Trabalhos em segundo plano (prévias) esperam enquanto houver
+/// alguma, para a exportação ter todos os núcleos.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn export_running() -> bool {
+    RUNNING.load(Ordering::Relaxed) > 0
+}
+
+/// Espera enquanto houver exportação em andamento (ou até `cancel`). Para laços de fundo.
+pub fn yield_to_export(cancel: &AtomicBool) {
+    while export_running() && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+struct RunningGuard;
+impl RunningGuard {
+    fn new() -> Self {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        RunningGuard
+    }
+}
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Etapas medidas da exportação, na ordem de [`STAGE_NAMES`].
+pub const STAGE_NAMES: [&str; 7] = [
+    "ler",
+    "decodificar",
+    "redimensionar",
+    "revelar",
+    "nitidez de saída e marca",
+    "codificar",
+    "gravar",
+];
+
+thread_local! {
+    static STAGES: Cell<[u64; 7]> = const { Cell::new([0; 7]) };
+}
+
+/// Soma o tempo desde `t` à etapa `i` desta thread e devolve um novo marco.
+fn stage(i: usize, t: Instant) -> Instant {
+    let now = Instant::now();
+    STAGES.with(|s| {
+        let mut v = s.get();
+        v[i] += (now - t).as_micros() as u64;
+        s.set(v);
+    });
+    now
+}
+
+fn take_stages() -> [u64; 7] {
+    STAGES.with(|s| s.replace([0; 7]))
 }
 
 /// Uma foto a exportar, com tudo o que é preciso para revelá-la e nomeá-la.
@@ -1012,14 +1075,22 @@ fn fast_jpeg_render(
     if it.format != Format::Jpeg {
         return Ok(None);
     }
-    let Some(dec) = crate::jpeg::decode_file(&it.path, need_long)? else {
+    let t = Instant::now();
+    let bytes = std::fs::read(&it.path).map_err(|e| Error::io(&it.path, e))?;
+    let t = stage(0, t);
+    let Some(dec) = crate::jpeg::decode_bytes(&bytes, need_long) else {
         return Ok(None);
     };
+    drop(bytes);
+    let t = stage(1, t);
     let (tw, th) = settings.target_size(dec.image.width(), dec.image.height());
     let img = crate::jpeg::resize_rgb8(&dec.image, tw, th, true)?;
     drop(dec.image);
+    let t = stage(2, t);
     let scale = tw.max(th) as f32 / dec.full_long.max(1) as f32;
-    Ok(Some(render_rgb8_image(&img, scale, &it.params)))
+    let out = render_rgb8_image(&img, scale, &it.params);
+    stage(3, t);
+    Ok(Some(out))
 }
 
 /// Revela, redimensiona, aplica marca d'água e codifica uma foto. Devolve o JPEG.
@@ -1044,6 +1115,7 @@ pub fn render_for_export(
     let mut img = match fast_jpeg_render(it, settings, need_long)? {
         Some(img) => img,
         None => {
+            let t = Instant::now();
             let (lin, kind, full_long) = decode_linear_ex(&it.path, it.format, need_long)?;
             let (tw, th) = settings.target_size(lin.width(), lin.height());
             let lin = if (tw, th) != lin.dimensions() {
@@ -1052,13 +1124,16 @@ pub fn render_for_export(
                 lin
             };
             let scale = lin.width().max(lin.height()) as f32 / full_long.max(1) as f32;
-            render(
+            let img = render(
                 &WorkingImage::from_linear(lin, kind).with_scale(scale),
                 &it.params,
             )
-            .image
+            .image;
+            stage(3, t);
+            img
         }
     };
+    let t = Instant::now();
     if let Some(sh) = &settings.sharpen {
         let (radius, amount) = sh.strength(img.width().max(img.height()));
         unsharp_luma(&mut img, radius, amount);
@@ -1066,6 +1141,7 @@ pub fn render_for_export(
     if let Some((m, cfg)) = mark {
         apply_watermark(&mut img, m, cfg);
     }
+    stage(4, t);
     let mut segs = Vec::new();
     if settings.metadata.exif
         && let Some(tiff) = exif_block(it, ident, img.width(), img.height())
@@ -1080,10 +1156,10 @@ pub fn render_for_export(
         segs.push(s);
     }
     let encode = |q: u8| -> Result<Vec<u8>> {
-        Ok(insert_app1(
-            crate::jpeg::encode(&img, q, settings.dpi)?,
-            &segs,
-        ))
+        let t = Instant::now();
+        let out = insert_app1(crate::jpeg::encode(&img, q, settings.dpi)?, &segs);
+        stage(5, t);
+        Ok(out)
     };
     let first = encode(settings.quality)?;
     let Some(kb) = settings.max_kb else {
@@ -1383,7 +1459,11 @@ pub fn run_export_job(
         status: "running".into(),
         run_done: 0,
         elapsed_ms: 0,
+        threads: 0,
+        stages_ms: vec![0; STAGE_NAMES.len()],
     };
+    let _running = RunningGuard::new();
+    let mut stage_us = [0u64; 7];
     let run_start = Instant::now();
     let base_count = prog.done + prog.failed + prog.skipped;
     on_progress(&prog);
@@ -1396,6 +1476,7 @@ pub fn run_export_job(
         .thread_name(|i| format!("pf-export-{i}"))
         .build()
         .map_err(|e| Error::Other(e.to_string()))?;
+    prog.threads = par;
     let mut taken = HashSet::new();
     let mark_ref = mark.as_ref().map(|m| (m, &wm_cfg));
 
@@ -1463,15 +1544,20 @@ pub fn run_export_job(
             work.par_iter()
                 .map(|(it, name)| {
                     let t = Instant::now();
+                    take_stages();
                     let r = render_for_export(it, &settings, mark_ref, &ident).and_then(|bytes| {
                         let n = bytes.len() as u64;
-                        write_new_file(&dest, name, &bytes).map(|p| (p, n))
+                        let tw = Instant::now();
+                        let r = write_new_file(&dest, name, &bytes).map(|p| (p, n));
+                        stage(6, tw);
+                        r
                     });
-                    (r, t.elapsed().as_millis())
+                    (r, t.elapsed().as_millis(), take_stages())
                 })
                 .collect()
         });
-        for ((it, _), (r, ms)) in work.iter().zip(results) {
+        for ((it, _), (r, ms, st)) in work.iter().zip(results) {
+            stage_us.iter_mut().zip(st).for_each(|(a, b)| *a += b);
             match r {
                 Ok((path, bytes)) => {
                     cat.finish_item(
@@ -1505,6 +1591,7 @@ pub fn run_export_job(
         }
         prog.run_done = prog.done + prog.failed + prog.skipped - base_count;
         prog.elapsed_ms = run_start.elapsed().as_millis() as u64;
+        prog.stages_ms = stage_us.iter().map(|u| u / 1000).collect();
         on_progress(&prog);
     }
     let status = if prog.failed > 0 {

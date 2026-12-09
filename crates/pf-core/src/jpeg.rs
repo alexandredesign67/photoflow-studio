@@ -54,7 +54,10 @@ fn pick_scale(full_long: u32, need_long: Option<u32>) -> turbojpeg::ScalingFacto
     let Some(need) = need_long else {
         return turbojpeg::ScalingFactor::ONE;
     };
-    for m in 1..=8usize {
+    // 7/8 fica de fora: só 1/8, 1/4, 1/2 e 1 têm transformada com SIMD, e a 7/8 reduz tão
+    // pouco que decodificar inteira é mais rápido (foto M de 10 MP: ~78 ms contra ~100 ms).
+    // 3/8, 5/8 e 6/8 ainda compensam pela redução de pixels (24 MP em 5/8: ~97 contra ~125 ms).
+    for m in [1usize, 2, 3, 4, 5, 6, 8] {
         // libjpeg arredonda para cima: ceil(lado * m / 8).
         if (full_long as usize * m).div_ceil(8) >= need as usize {
             return turbojpeg::ScalingFactor::new(m, 8);
