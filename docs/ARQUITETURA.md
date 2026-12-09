@@ -278,6 +278,15 @@ Quatro perfis vêm prontos (Esportivo Full, Entrega HD, Instagram, Sem marca d'�
 
 Custo por foto em 3450 px, 1 thread (`--example export_stages`): decodificar ~100 ms (o limite agora; é a decodificação de entropia do JPEG, não paraleliza dentro de uma foto), redimensionar ~45 ms, revelar ~118 ms, nitidez ~55 ms, codificar ~18 ms. No app, 408 fotos de teste (a maioria 1600 px) saíram em 12 s (32,8 fotos/s).
 
+**Com nitidez e redução de ruído da Revelação** (caso típico de preset do Lightroom: nitidez 40, ruído de luminância 20, ruído de cor 25; `PF_DETALHE=1 --example export_bench`). Esses filtros agora rodam em faixas de 128 linhas com margem (resultado idêntico ao da imagem inteira, teste `bands_match_whole_image`), com buffers reaproveitados por thread e o desfoque horizontal em 8 linhas intercaladas (`--example detail_bench`: ~1,1 s → ~0,2–0,3 s por foto em 3450 px, 1 thread):
+
+| Perfil | Antes | Agora (4 threads) |
+|---|---|---|
+| Aresta longa 3450, nitidez tela | 2,5 fotos/s | 6,1 fotos/s |
+| Aresta longa 2048 | 7,5 fotos/s | 15,8 fotos/s |
+| Aresta longa 1350 | — | 28,3 fotos/s |
+| Resolução total | — | 2,1 fotos/s |
+
 **No Ryzen 5 5600G** (6 núcleos/12 threads, mais rápido por núcleo que este Xeon) espera-se cerca de 2,5–3× estes números, mas **não foi medido**: a fila mostra fotos/s para conferir. Disco: SSD é recomendado; com 11 MB por foto, 2000 fotos são ~22 GB de leitura.
 
 **RAW** (CR3 da SL3, 1 thread por foto, caminho antigo): resolução total q92 ~2,9 s; 2048 px ~0,70 s; 3450 px com nitidez ~2,9 s.

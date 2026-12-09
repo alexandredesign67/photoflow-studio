@@ -545,20 +545,24 @@ fn finish(
         a
     };
     let histogram = if crate::detail::active(&p.sharpening, &p.noise) {
-        let mut enc_img = vec![0f32; w * h * 3];
-        enc_img
-            .par_chunks_mut(w * 3 * ROWS)
-            .enumerate()
-            .for_each(|(k, dst)| fill(k * ROWS, dst));
-        crate::detail::apply(&mut enc_img, w, h, scale, &p.sharpening, &p.noise);
-        out.par_chunks_mut(w * 3 * ROWS)
-            .zip(enc_img.par_chunks(w * 3 * ROWS))
-            .map(|(dst, src)| {
+        // Ruído/nitidez em faixas com margem: nunca monta a imagem inteira em f32.
+        crate::detail::banded(
+            w,
+            h,
+            scale,
+            &p.sharpening,
+            &p.noise,
+            128,
+            &mut out,
+            &fill,
+            |dst, src| {
                 let mut hist = vec![0u32; 768];
                 quantize(dst, src, &mut hist);
                 hist
-            })
-            .reduce(|| vec![0u32; 768], reduce)
+            },
+        )
+        .into_iter()
+        .fold(vec![0u32; 768], reduce)
     } else {
         out.par_chunks_mut(w * 3 * ROWS)
             .enumerate()

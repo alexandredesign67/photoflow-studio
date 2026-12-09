@@ -24,6 +24,17 @@ fn main() {
         })
         .collect();
     files.sort();
+    // PF_DETALHE=1: ajustes de um preset típico do Lightroom (nitidez 40, ruído 20/25).
+    let mut params = DevelopParams {
+        exposure: 0.3,
+        contrast: 10.0,
+        ..Default::default()
+    };
+    if std::env::var("PF_DETALHE").is_ok_and(|v| v == "1") {
+        params.sharpening.amount = 40.0;
+        params.noise.luminance = 20.0;
+        params.noise.color = 25.0;
+    }
     let items: Vec<ExportItem> = files
         .iter()
         .map(|f| {
@@ -52,11 +63,7 @@ fn main() {
                 rating: 0,
                 event: None,
                 edit_version: None,
-                params: DevelopParams {
-                    exposure: 0.3,
-                    contrast: 10.0,
-                    ..Default::default()
-                },
+                params: params.clone(),
                 width: Some(w as i64),
                 height: Some(h as i64),
             }
